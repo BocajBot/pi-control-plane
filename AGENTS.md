@@ -6,8 +6,10 @@ of truth for user-visible expectations.
 
 ## Preserve
 
-- Control-plane modes and fail-closed policy behavior: credential protection,
-  read-before-edit, backup-before-edit, thinking-budget, and malformed-state recovery.
+- Overlay-only behavior: the extension never intercepts, gates, prompts on, or
+  rewrites a tool call. No mode, phase, autonomy, policy, sandbox, remembered-rule,
+  thinking-budget, or keybind-consent layer. Preserve malformed-state recovery
+  (unreadable/unknown-schema entries fall back to empty defaults).
 - Both model selectors: extension `/models` + `alt+m`, and native `/model`.
   Native `/model` scoped OpenRouter pricing is an installed-runtime patch.
   Repair source and executable bundle together; run

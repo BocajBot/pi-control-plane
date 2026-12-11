@@ -8,9 +8,7 @@
 
 import { createHash } from "node:crypto";
 import {
-  type Autonomy,
   type ContextSnapshot,
-  type Phase,
   SNAPSHOT_SCHEMA_VERSION,
   type SnapshotItem,
 } from "./types.ts";
@@ -34,8 +32,6 @@ export interface SnapshotInputs {
   redactedSystemPrompt: string | null;
   /** Metadata of the last observed provider payload (redacted), if any. */
   providerPayload: { length: number; hash: string } | null;
-  phase: Phase;
-  autonomy: Autonomy;
 }
 
 export function buildSnapshot(inputs: SnapshotInputs): ContextSnapshot {
@@ -61,7 +57,5 @@ export function buildSnapshot(inputs: SnapshotInputs): ContextSnapshot {
     systemPromptHash: inputs.redactedSystemPrompt !== null ? sha256(inputs.redactedSystemPrompt) : null,
     providerPayloadLength: inputs.providerPayload?.length ?? null,
     providerPayloadHash: inputs.providerPayload?.hash ?? null,
-    phase: inputs.phase,
-    autonomy: inputs.autonomy,
   };
 }

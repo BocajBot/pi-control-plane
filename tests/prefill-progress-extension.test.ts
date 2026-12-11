@@ -70,8 +70,14 @@ test("turn_start tails the llama-swap log stream and sets Working NN%", async ()
   const stream = makeLogStream();
   let fetchUrl = "";
   let signal: AbortSignal | undefined;
+  const probes: string[] = [];
   const originalFetch = globalThis.fetch;
   globalThis.fetch = (async (url: string, init?: { signal?: AbortSignal }) => {
+    // Base resolution probes /logs first; only the stream URL carries the body.
+    if (url.endsWith("/logs")) {
+      probes.push(url);
+      return { ok: true, body: { cancel: async () => {} } };
+    }
     fetchUrl = url;
     signal = init?.signal;
     return { ok: true, body: stream.body };
@@ -88,6 +94,9 @@ test("turn_start tails the llama-swap log stream and sets Working NN%", async ()
     await pi.emit("turn_start", { type: "turn_start", turnIndex: 0, timestamp: 0 }, ctx);
     await tick(); // let the reader start pulling
     assert.match(fetchUrl, /\/logs\/stream\/qwen3-8-27b-pi-q6\?no-history$/);
+    // The first candidate answered, so no second port is probed.
+    assert.deepEqual(probes, ["http://127.0.0.1:8080/logs"]);
+    assert.match(fetchUrl, /^http:\/\/127\.0\.0\.1:8080\//);
 
     stream.push(
       "2.03.052.495 I slot print_timing: id  0 | task 267 | prompt processing, n_tokens =   2048, progress = 0.42, t =   4.55 s / 450.26 tokens per second\n",
@@ -146,10 +155,15 @@ test("each turn tails the current model, so a mid-run model switch or reload is 
   prefillProgressExtension(pi);
 
   const urls: string[] = [];
+  const probes: string[] = [];
   const signals: (AbortSignal | undefined)[] = [];
   const streams: ReturnType<typeof makeLogStream>[] = [];
   const originalFetch = globalThis.fetch;
   globalThis.fetch = (async (url: string, init?: { signal?: AbortSignal }) => {
+    if (url.endsWith("/logs")) {
+      probes.push(url);
+      return { ok: true, body: { cancel: async () => {} } };
+    }
     urls.push(url);
     signals.push(init?.signal);
     const s = makeLogStream();
@@ -176,6 +190,8 @@ test("each turn tails the current model, so a mid-run model switch or reload is 
     await tick();
     assert.equal(urls.length, 2);
     assert.match(urls[1]!, /\/logs\/stream\/nemotron-3-5-bolt-q4-p1\?no-history$/);
+    // The resolved base is cached: one probe for two turns.
+    assert.equal(probes.length, 1);
 
     streams[1]!.push(
       "2.24.810.505 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =  36278, progress = 0.88, t =  77.53 s / 467.95 tokens per second\n",

@@ -3,7 +3,7 @@
 ## Metadata
 - Repository: `pi-control-plane`
 - Root: `/home/bocaj/Documents/pi-control-plane`
-- Purpose: Pi extension package for execution policy, context controls, model selection, diagnostics, credits, and task tracking.
+- Purpose: Overlay extension for Pi — context controls, model selection, diagnostics, credits, and task tracking. It never intercepts or gates tool calls.
 - Branch: `master`
 - Mapped commit: `d526f2b1be9c13421198b3b2ac2c54e4bc484831` (task-relevant sections verified; older unrelated sections partial)
 - Working tree: Initially clean; current prompt-navigation and saved-default changes uncommitted.
@@ -24,13 +24,13 @@
 | `AGENTS.md` | Repository-specific agent continuity | Preservation rules and documentation protocol; README carries feature inventory |
 | `src/control-plane/` | Domain and rendering modules | `todo.ts` owns task state transitions and rendering |
 | `tests/` | Unit and extension integration tests | `extension-harness.test.ts` exercises fake Pi lifecycle |
-| `policy/` | Tool profiles and default policy | Security-sensitive enforcement inputs |
+| `policy/` | Tool profiles (`profiles.json`) | Loadout allowlists only — no permission rules |
 | `docs/` | Architecture, TUI, testing, security | Commands and expected test counts documented here |
 
 ## Entry Points
 | Entry Point | Path | Execution Flow |
 |-------------|------|----------------|
-| Control plane | `extensions/control-plane.ts` | Pi loader -> register tools/events/UI -> state restoration -> policy enforcement |
+| Control plane | `extensions/control-plane.ts` | Pi loader -> register tools/events/UI -> state restoration -> status/rendering |
 | Model picker | `extensions/model-picker.ts` | Startup or `/models` -> model filtering and selection |
 
 ## Major Components
@@ -43,10 +43,10 @@
 - Tests: `tests/todo.test.ts`, `tests/extension-harness.test.ts`
 - Risks and invariants: IDs remain stable; malformed entries ignored; branch state follows active branch; completing a task removes it from persistent live state and writes a transcript completion entry; widget never exceeds terminal width; task text wraps without dropping words; cyberpunk theme supplies Todo-specific neon-purple tokens with safe stock-theme fallbacks.
 
-### Policy and modes
-- Responsibility: Active tools, phase/autonomy gates, confirmations, persistence.
-- Primary paths: `src/control-plane/tool-policy.ts`, `src/control-plane/state.ts`, `policy/`
-- Risks and invariants: Tool registration must not bypass policy or approval gates; Pi-owned package reads are allowed only below agent dir while `auth.json` and all mutations remain blocked.
+### Overlay state and tool profiles
+- Responsibility: Source toggles, previous context snapshot, per-feature session entries, active-tool loadouts.
+- Primary paths: `src/control-plane/state.ts`, `src/control-plane/types.ts`, `policy/profiles.json`
+- Risks and invariants: The extension must never handle `tool_call`/`tool_result` or return a permission decision. Malformed entries fall back to empty defaults. `alwaysDisabledTools` narrows a profile loadout only; a single `/context toggle tool:<name>` still overrides it.
 
 ### Model picker
 - Responsibility: Filter and select registry models with paging and price badges.
@@ -72,10 +72,10 @@ Relevant symbols:
 - `src/control-plane/todo.ts`: task mutations, restoration, prompt and widget rendering
 
 ## Cross-Cutting Systems
-- Configuration: `policy/*.json`, Pi user settings outside repository
+- Configuration: `policy/profiles.json` (tool loadouts), Pi user settings outside repository
 - Persistence: append-only Pi session custom entries plus atomic workspace task JSON under Pi agent state
 - Error handling: malformed persisted state ignored; invalid task operations return structured errors
-- Security: tool calls pass through central policy handler
+- Security: the extension never handles tool calls; redacted observation only
 
 ## Test Architecture
 | Type | Location | Command | Notes |
@@ -94,12 +94,12 @@ Relevant symbols:
 | Change Type | Likely Areas | Required Validation |
 |-------------|--------------|---------------------|
 | Task behavior | task module, extension entry, TUI docs | focused tests, full tests, Pi loader smoke |
-| Tool policy | policy module and profiles | policy and extension harness tests |
+| Tool profiles | `profiles.ts`, `policy/profiles.json` | profiles and extension harness tests |
 | Model picker rows/navigation | model-picker pure logic and extension | model-picker tests, live TUI capture |
 | Footer credits | credits module and extension lifecycle | credits and extension harness tests |
 
 ## Sensitive or Restricted Areas
-- `policy/` controls execution authorization.
+- `policy/` holds tool profiles only; it authorizes nothing.
 - OpenRouter credentials remain external; tests use fabricated values.
 - User Pi settings and session files are runtime state outside repository.
 
@@ -118,7 +118,7 @@ Relevant symbols:
 |--------------------------|-------------------|--------|
 | Working tree | Task tracking, TUI, tests | Added task tool persistence, pinned widget, immediate repaint, reload and branch restoration coverage. |
 | Working tree | Task tracking, TUI, tests | Completing a task now removes it from live state and appends its completion sentence to the transcript. |
-| Working tree | Model picker and policy | Restored OpenRouter input/output price labels and permitted Pi package documentation reads without exposing credentials. |
+| Working tree | Model picker | Restored OpenRouter input/output price labels. |
 | Working tree | Native Pi model selector | Scoped OpenRouter models now restore cached catalog pricing; runtime-bundle regression test guards installed `/model`. |
 | Working tree | Agent continuity | Added root AGENTS.md directing future sessions to preservation rules and required documentation updates. |
 

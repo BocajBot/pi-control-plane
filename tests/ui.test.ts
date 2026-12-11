@@ -131,21 +131,15 @@ test("formatFooterStats omits zero segments and unknown values", () => {
 });
 
 
-test("minimal footer exposes only contextual state and preserves restriction reasons", async () => {
-  const { defaultState } = await import("../src/control-plane/state.ts");
-  const state = defaultState();
-  assert.deepEqual(compactFooterState(state, true, 10, false), {
-    mode: "Plan", attention: [], // discuss/read-only -> the sole read-only mode "Plan"
-  });
-  assert.match(compactFooterState(state, true, 75, false).attention.map((item) => item.text).join(), /~75% estimated.*compact/);
-  assert.match(compactFooterState(state, true, 90, true).attention.map((item) => item.text).join(), /90% at last request/);
-  assert.equal(compactFooterState(state, true, 90, true).attention[0].color, "error");
-  assert.equal(compactFooterState(state, true, 75, false).attention[0].color, "warning");
-  state.phase = "execute";
-  state.autonomy = "unattended";
-  const blocked = compactFooterState(state, false, null, false);
-  assert.equal(blocked.mode, "Read-only");
-  assert.match(blocked.attention.map((item) => item.text).join(), /policy invalid/);
+test("minimal footer exposes only contextual state", () => {
+  // The overlay footer carries context-pressure attention only: there is no
+  // mode segment and no restriction/policy reason to report.
+  assert.deepEqual(compactFooterState(10, false), { attention: [] });
+  assert.match(compactFooterState(75, false).attention.map((item) => item.text).join(), /~75% estimated.*compact/);
+  assert.match(compactFooterState(90, true).attention.map((item) => item.text).join(), /90% at last request/);
+  assert.equal(compactFooterState(90, true).attention[0].color, "error");
+  assert.equal(compactFooterState(75, false).attention[0].color, "warning");
+  assert.deepEqual(compactFooterState(null, false), { attention: [] });
 });
 
 

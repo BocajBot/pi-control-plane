@@ -16,12 +16,10 @@ The entry point registers everything against the `ExtensionAPI` Pi passes to the
 Verified against pi 0.85.1 (`dist/core/extensions/types.d.ts`):
 
 | Hook | Used for |
-|---|---|
+|---|---|---|
 | `session_start` | Restore state from session entries and workspace task storage, re-apply tool toggles, show status |
-| `before_agent_start` | Apply source toggles (verified excision), append the control-plane block to the system prompt (ephemeral, per-turn) |
+| `before_agent_start` | Apply source toggles (verified excision), append the scratchpad and To-Do blocks to the system prompt (ephemeral, per-turn) |
 | `before_provider_request` | Capture redacted payload length + sha256 (metadata only; payload never stored or persisted) |
-| `tool_call` | The enforcement point: allow / confirm / block every tool call |
-| `tool_result` | Read-credit accounting (refreshReadCredit) |
 | `context` | Context-editor overlay merge (ctrl+alt+e override applied per turn, invalidated on shrink) |
 | `message_update` | Time-to-first-text timing and throttled live credit refreshes |
 | `message_end` | Immediate OpenRouter response-cost projection and endpoint reconciliation |
@@ -29,12 +27,18 @@ Verified against pi 0.85.1 (`dist/core/extensions/types.d.ts`):
 | `agent_settled`, `model_select` | Refresh the footer status segment; settled agents also refresh credits |
 | `session_tree` | Select newest valid branch/workspace task state and repaint the top-right overlay |
 
+**`tool_call` and `tool_result` are deliberately not handled.** The overlay never
+observes, blocks, confirms, or rewrites a tool call; tool permission is entirely
+Pi's and any other extension's business. `tests/extension-harness.test.ts`
+asserts that emitting `tool_call` produces no handler result, no dialog, and no
+input mutation, so the property cannot regress silently.
+
 ## State model
 
-`ControlPlaneState` (schemaVersion 2): phase, autonomy, previousContextSnapshot, sourceToggles, updatedAt.
+`ControlPlaneState` (schemaVersion 2): previousContextSnapshot, sourceToggles, updatedAt.
 
-- Persisted via `pi.appendEntry("pi-control-plane-state", state)` on every change. Custom entries live in the session file but never enter LLM context, and they survive `/compact` (compaction summarizes messages; entries remain on the branch). The same pattern carries the scratchpad, sandbox, remembered rules and the workload-timing ledger, each with its own entry type and schema.
-- Restoration (`state.ts: restoreFromEntries`) walks the branch backward, takes the newest entry that passes strict validation, ignores malformed ones, and falls back to the read-only default (Plan) when prior state existed but was malformed — never to an edit mode. A session with nothing ever persisted opens in Auto (`freshState`). An unknown `schemaVersion` is malformed by definition (bumped 1 -> 2 when the task-brief subsystem was removed, so a session saved under the old shape restores read-only rather than partially).
+- Persisted via `pi.appendEntry("pi-control-plane-state", state)` on every change. Custom entries live in the session file but never enter LLM context, and they survive `/compact` (compaction summarizes messages; entries remain on the branch). The same pattern carries the scratchpad, the To-Do list, the model swap, and the workload-timing ledger, each with its own entry type and schema.
+- Restoration (`state.ts: restoreFromEntries`) walks the branch backward, takes the newest entry that passes strict validation, ignores malformed ones, and falls back to empty defaults. An unknown `schemaVersion` is malformed by definition (bumped 1 -> 2 when the task-brief subsystem was removed). Legacy `phase`/`autonomy` fields written by the enforcement-era build are ignored rather than rejected, so old sessions resume with their toggles intact and no mode state.
 - Task state also uses an atomic workspace-keyed JSON file under `~/.pi/agent/state/control-plane/todos/` (or `PI_CONTROL_PLANE_STATE_DIR`). Startup selects the newer valid session or workspace snapshot. This lets separate Pi sessions/windows in the same workspace resume one workload without putting runtime state in the repository.
 
 `/task clear` (`/todo-clear` is an alias) replaces the in-memory task items
@@ -59,15 +63,38 @@ Three mechanisms, by kind:
 
 **Honesty rule:** when verification fails, the toggle is reverted, the user is warned, and the source is reported as enabled. A source is never displayed as disabled while it still reaches the provider. Prompt templates are shown as `not toggleable` because Pi provides no honest exclusion mechanism for them.
 
-## Control-plane injection block
+## Prompt injection: scratchpad and tasks
 
-`before_agent_start` returns `{ systemPrompt: original + "\n\n" + block }`. Because the return value replaces the prompt only for that turn, injection is ephemeral: no duplicate messages accumulate in the session. The block contains the mode and the behavioral requirements, capped at `LIMITS.injectionTotal` chars (truncation marked `[TRUNCATED]`).
+`before_agent_start` returns `{ systemPrompt: original + "\n\n" + block }` for
+the scratchpad notes and the open task list. Because the return value replaces
+the prompt only for that turn, injection is ephemeral: no duplicate messages
+accumulate in the session. Each block is capped at `LIMITS.injectionTotal` chars
+(truncation marked `[TRUNCATED]`) and an empty block renders nothing, so there is
+no per-turn noise. Nothing here authorizes anything — it is state the model
+should be able to see.
 
 ## Context editor (ctrl+alt+e)
 
 `context-editor.ts` (pure) serializes the effective context — system prompt + messages captured from the `context` event — into a marker-delimited document, parses the edited result, and splices text edits back while preserving non-text blocks verbatim. The entry suspends the TUI with the same `tui.stop()` → spawn (stdio inherit) → `tui.start()` pattern Pi's own external-editor support uses, launching nvim (vim fallback) on a mode-0600 temp file that is always unlinked.
 
 An accepted edit becomes an in-memory `Overlay { messages, baseCount, systemPrompt }`. On every `context` event the overlay replaces the first `baseCount` live messages and newer messages are appended unchanged (`mergeOverlay`); if the live conversation shrinks below `baseCount` (compaction, tree navigation) the overlay is invalidated with a notification. The system-prompt override substitutes the base prompt in `before_agent_start` before toggles and the control-plane block apply. `/context restore` clears it; the status segment shows `Context edited` while active. Nothing about the override is persisted.
+
+## Prefill progress
+
+`extensions/prefill-progress.ts` registers `turn_start`, `message_update`,
+`turn_end`, and `agent_end`. On each turn it resolves a llama-swap base URL
+(`LLAMA_SWAP_URL`, else `127.0.0.1:8080`, else `127.0.0.1:9292`) with a 1 s
+probe, then tails `GET /logs/stream/<model>?no-history` on the turn's abort
+signal. Parsing lives in `src/control-plane/prefill-progress.ts`: complete lines
+are matched against `prompt processing … progress = X.XX`, buffering a partial
+line across chunk boundaries. The value becomes `Working NN%` via
+`setWorkingMessage`; the first assistant content block, turn end, or agent end
+restores the default message.
+
+Only `llama-swap` models are tailed. A probe deadline is intentionally detached
+from the stream: leaving a timeout attached to the response would abort the
+stream mid-prefill. A cached base is dropped when it stops answering, so a
+llama-swap restart on a different port recovers on the next turn.
 
 ## Custom model picker persistence
 
@@ -86,86 +113,35 @@ awaits `flush`, and checks write errors before reporting success. Errors never
 include raw settings content. No runtime patch, tool, or global Ctrl+s shortcut
 is added; thinking defaults and project settings are untouched.
 
-## Keybind consent (`shift+tab`, `/control-keys`)
-
-Pi reserves `shift+tab` for `app.thinking.cycle` and skips extension claims on
-reserved keys unless the user unbinds the action in `keybindings.json`. The
-extension therefore claims the extra mode-cycle key only after a recorded
-consent, and never edits the user's keymap silently:
-
-- **State:** `~/.pi/agent/control-plane-keys.json` (`KeybindConsent`):
-  `decision` = `claude` | `custom` | `keep-pi-defaults`, the recorded
-  `customKey`, the `unboundActions` this consent wrote, and `decidedAt`.
-  Malformed state is reported and treated as "no decision yet" — never
-  overwritten silently.
-- **Factory time:** with `decision: claude` the entry registers `shift+tab`
-  (working only if the unbind exists); with `custom` it registers the recorded
-  key; otherwise nothing beyond `alt+p`.
-- **First interactive session** (`session_start`, TUI only, fire-and-forget so
-  startup ordering is untouched): `ctx.ui.custom` dialog — Claude-style /
-  record your own / keep Pi defaults (esc = keep). The recorder captures a key
-  via pi-tui's `parseKey`, refuses unmodified keys (editor safety) and this
-  extension's own shortcuts, then `ctx.ui.confirm` states exactly which Pi
-  actions are affected before anything is written: reserved occupants are
-  unbound in `keybindings.json` (merge-preserving, atomic write, fail-closed on
-  malformed files); non-reserved occupants keep their entries (Pi gives
-  extension claims priority and logs a diagnostic).
-- **Drift:** later sessions re-check `expectedUnboundActions` against
-  `keybindings.json` and report re-bound actions without auto-repairing.
-- **Cheat sheet:** the alt+h mode-cycle line reflects the recorded state
-  (`alt+p`, `alt+p / shift+tab`, or `alt+p / <customKey>`), never the intent.
-
-Pure logic (state IO, key validation, occupant detection, unbind merge, drift)
-lives in `src/control-plane/keybind-consent.ts`;
-`tests/keybind-consent-runtime.test.ts` verifies the whole chain against the
-real loader, `ExtensionRunner.getShortcuts` diagnostics, and
-`KeybindingsManager.create`.
-
 ## Command flow
 
 `registerCommand` handlers parse arguments through the pure parsers in `commands.ts` (usage errors are data, not exceptions), act on state, persist, refresh status, and emit chat-visible output as custom entries (`pi-control-plane-output`) rendered by a registered entry renderer — visible in the TUI, excluded from LLM context.
 
-## Tool authorization precedence
+## Removed: enforcement layer
 
-Implemented in `tool-policy.ts: evaluateToolCall`, in this order; the first applicable restriction wins:
+The package used to be a control plane in the authorization sense: it handled
+`tool_call`, classified tools, canonicalized paths, and resolved an
+allow / confirm / block decision from a workflow phase plus an autonomy level
+(`plan`/`manual`/`accept`/`auto`), with a credential-path policy file, a
+read-before-edit read set, pre-mutation backups, remembered "Always" rules, a
+bubblewrap sandbox for `bash`, a per-message thinking budget, and a
+consent-gated `shift+tab` mode cycle.
 
-```text
-workflow phase         -> Discuss/Plan/Verify block mutate/shell/unknown
-autonomy               -> read-only: block; attended: confirm;
-                          restricted/unattended: policy
-(the user sets both through one /mode setting: plan implies read-only,
-manual -> execute+attended, accept -> execute+auto, auto -> execute+unattended;
-internally the two layers stay separate and legacy saved combos are coerced
-without escalation)
-tool classification    -> read / mutate / shell / unknown (unknown never safe;
-                          local_web_search is a registered custom tool classified read)
-path checks            -> canonicalize (symlinks, .., nonexistent tails), then
-                          root containment OR an allowlisted prefix
-                          (policy.allowPathPrefixes, realpath'd at check time),
-                          then the credential-path deny list either way
-```
+All of it was deleted, along with `tool-policy.ts`, `backup.ts`, `rules.ts`,
+`sandbox.ts`, `keybind-consent.ts`, `thinking-budget.ts`,
+`sensitive-paths.ts`, `policy/default-policy.json`, and their tests. Pi decides
+what a tool may do; this extension only renders state. Do not reintroduce a
+`tool_call` handler, a mode/phase/autonomy concept, or a policy file: the
+overlay's value is that it cannot change or block what the agent does.
 
-The confirm action is executed by the entry (`ctx.ui.confirm`); a denied dialog or a missing dialog API both result in a block.
+## Structured overlay state
 
-## Bwrap sandboxing (`sandbox.ts`, `/bwrap`)
-
-Applied strictly *after* the precedence chain above resolves to allow (either directly, or via an approved confirmation) - never instead of it, and never influencing `evaluateToolCall`'s decision itself. `sandbox.ts` is pure (no Pi imports, no filesystem access - `roBindPaths`/`shadowDirs`/`shadowFiles` are resolved by the wiring layer, `sandboxOptionsFor` in `extensions/control-plane.ts`, the same "fs is injected" split as `tool-policy.ts`'s `PathOps`) and exposes one security-relevant function, `buildSandboxedCommand`, which turns a `bash` command string into a `bwrap ... -- /bin/sh -c '<original, single-quote-escaped>'` invocation. The `tool_call` handler mutates `event.input.command` in place at the two points execution is actually granted (the plain-allow return, and the post-confirmation return) - this relies on the documented Pi contract that `ToolCallEvent.input` is mutable and patches the call before execution (`@earendil-works/pi-coding-agent`'s `types.d.ts`).
-
-State (`SandboxState`: `enabled`, `network`) is its own entry type and schema version (`SANDBOX_ENTRY_TYPE`/`SANDBOX_SCHEMA_VERSION`), restored with the identical walk-backward-take-first-valid pattern as `state.ts`/`scratchpad.ts` - deliberately not folded into `ControlPlaneState` so this feature's schema can evolve independently.
-
-Credential shadowing inside the sandbox's read-only-bound `$HOME` reuses `policy/default-policy.json`'s existing `denyPathSubstrings`/`denyPathBasenames` (the same list `tool-policy.ts` already enforces for `read`/`edit`/`write`) rather than maintaining a second list that could drift - resolved fresh per call in `sandboxOptionsFor`, same no-caching posture as `tool-policy.ts:resolveAllowPrefixes` and for the same reason (project root, cwd, and `$HOME`'s contents can all change between calls). See `docs/SECURITY.md` for exactly what this does and does not cover.
-
-## Milestone 2: unattended autonomy, web search, scratchpad, out-of-root allowlists
-
-All four seams named in the original milestone plan are now implemented, each exactly where that plan said it would live:
-
-- **Unattended autonomy** (`tool-policy.ts`, `types.ts`, `state.ts`): `"unattended"` is an `AUTONOMY_LEVELS` value; the user-facing `auto` mode selects execute+unattended. Originally this level routed through the same `RestrictedPolicy` enforcement as restricted (root containment, `allowBash` gate, unknown-tool denial); the mode-ladder fix removed that routing because it made the top of the ladder stricter than its middle (Manual confirms shell/unknown; old Unattended blocked them). Unattended now returns only allow or block — no human is present to answer a confirmation — with two surviving guards: an unloadable/invalid policy fails closed to read-only, and credential-pattern paths stay categorically blocked. Pi-owned package/config reads under its agent directory are the deliberate exception used by the shared sensitive-read classifier; `auth.json` remains protected and mutations still use the full deny list. Everything else (shell, unknown tools, out-of-root targets) runs, and the entry point (`extensions/control-plane.ts`, `tool_call` handler) logs every *allowed* mutating/shell call as a `DIAGNOSTIC_ENTRY_TYPE` entry — the audit trail that compensates for nobody watching in real time.
-- **Web search** (`websearch.ts`, new): pure module (injected `fetch`, no Pi imports) targeting the user's local searxng instance (`http://127.0.0.1:8888` by default, overridable via `PI_CONTROL_PLANE_SEARXNG_URL`) via its `?format=json` API — explicitly not a paid API, matching the original plan. Registered as `local_web_search` via `pi.registerTool` in the entry point, dynamically importing `typebox` with the same load-outside-Pi fallback pattern already used for `@earendil-works/pi-coding-agent`/`@earendil-works/pi-tui` (if `typebox` is unavailable, the tool is simply not registered). Classified as a `read` tool in `tool-policy.ts` (`READ_TOOLS`), so it is available in every mode like `grep` or `find`, never gated behind an execute stage.
-  - **Named `local_web_search`, not `web_search`** (renamed 2026-07-22, before ever shipping under the original name - checked via `pi list` + reading Pi's own `agent-session.js`): Pi's tool registry (`_refreshToolRegistry` in `agent-session.js`) merges every extension's tools into one flat `Map`, later `packages` entries overwriting earlier ones by name, with no error and no picker (contrast with *command* names, which Pi disambiguates automatically via an `invocationName` suffix - see `resolveRegisteredCommands` in `extensions/runner.js`). `pi-web-access`, if installed, registers a tool literally named `web_search`; reusing that name here would have silently and permanently shadowed this tool the moment both extensions loaded, with nothing anywhere indicating it had happened. Lesson for any future custom tool added to this package: grep every other installed extension's `registerTool` calls first, or prefix the name distinctly.
-- **Scratchpad** (`scratchpad.ts`, new): a `SCRATCHPAD_ENTRY_TYPE` custom entry alongside the state entry, restored with the identical walk-backward-take-first-valid pattern as `state.ts:restoreFromEntries` (`restoreScratchpadFromEntries`). Survives `/compact` the same way state does. `/scratchpad [add <text>|remove <id>|clear]`. Notes are injected into the system prompt each turn (`before_agent_start`, after the control-plane block) via `renderScratchpadBlock`, capped at `LIMITS.injectionTotal`; an empty scratchpad renders nothing (no per-turn noise). The control plane never writes, edits, or summarizes note content on the model's behalf — same "never invent what you cannot observe" posture as the rest of this codebase.
-- **Out-of-root allowlists** (`tool-policy.ts`, `types.ts`, `policy/default-policy.json`): `RestrictedPolicy.allowPathPrefixes: string[]` (policy schema bumped 1 -> 2 — a schema-1 policy file is an unknown version and fails closed to Read-only, deliberately, not a bug). `isAllowedDestination` widens the Restricted-mode mutate-branch destination check: a canonical target outside the project root is still permitted if it falls under one of the allowlisted prefixes, each resolved via `realpath` at check time; an entry that does not exist on disk is skipped entirely (never a literal-string fallback match). Deny patterns (credential paths) still apply inside an allowlisted prefix exactly as inside the root — the allowlist only widens *where* writes may land, never *what* is denied. Since the mode-ladder fix, Unattended no longer routes through this engine (see the unattended bullet above); the restricted branch and this allowlist are retained for the `restricted` autonomy level, which no user-facing mode currently selects.
-
-Test coverage: `tests/tool-policy.test.ts` (unattended allow/block matrix + mode-ladder monotonicity + allowlist, pure), `tests/scratchpad.test.ts`, `tests/websearch.test.ts` (pure, injected fetch/fs), `tests/extension-harness.test.ts` (end-to-end: command registration, tool registration, gate + audit-log wiring, scratchpad persistence + injection).
+Each independently-evolving feature owns its own entry type and schema version,
+restored with the identical walk-backward-take-first-valid pattern as
+`state.ts` (`SCRATCHPAD_ENTRY_TYPE`, `TODO_ENTRY_TYPE`, `SWAP_ENTRY_TYPE`,
+`TIMING_ENTRY_TYPE`, `OUTPUT_ENTRY_TYPE`, `DIAGNOSTIC_ENTRY_TYPE`). Nothing is
+folded into `ControlPlaneState` so a feature's schema can evolve without
+touching the others.
 
 ## Cross-extension tool redundancy: `alwaysDisabledTools`
 

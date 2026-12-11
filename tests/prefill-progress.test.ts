@@ -9,6 +9,7 @@ import { test } from "node:test";
 import {
   createPrefillProgressParser,
   formatWorkingMessage,
+  swapBaseCandidates,
 } from "../src/control-plane/prefill-progress.ts";
 
 const LINE = (p: number, tokens = 2048) =>
@@ -70,4 +71,37 @@ test("formatWorkingMessage: renders a percentage", () => {
   assert.equal(formatWorkingMessage(0), "Working 0%");
   assert.equal(formatWorkingMessage(1), "Working 100%");
   assert.equal(formatWorkingMessage(0.995), "Working 100%");
+});
+
+// llama-swap's default listen port (9292) is not where most hosts run it, and a
+// single hardcoded base meant "Working NN%" never appeared at all. The
+// candidates therefore try the configured URL first, then the usual ports.
+test("swapBaseCandidates: configured URL first, then common ports", () => {
+  assert.deepEqual(swapBaseCandidates("http://10.0.0.5:7777"), [
+    "http://10.0.0.5:7777",
+    "http://127.0.0.1:8080",
+    "http://127.0.0.1:9292",
+  ]);
+});
+
+test("swapBaseCandidates: unset falls back to the built-in ports", () => {
+  assert.deepEqual(swapBaseCandidates(undefined), [
+    "http://127.0.0.1:8080",
+    "http://127.0.0.1:9292",
+  ]);
+  assert.deepEqual(swapBaseCandidates("   "), [
+    "http://127.0.0.1:8080",
+    "http://127.0.0.1:9292",
+  ]);
+});
+
+test("swapBaseCandidates: trims trailing slashes and de-duplicates", () => {
+  assert.deepEqual(swapBaseCandidates("http://127.0.0.1:8080/"), [
+    "http://127.0.0.1:8080",
+    "http://127.0.0.1:9292",
+  ]);
+  assert.deepEqual(swapBaseCandidates("http://127.0.0.1:9292"), [
+    "http://127.0.0.1:9292",
+    "http://127.0.0.1:8080",
+  ]);
 });

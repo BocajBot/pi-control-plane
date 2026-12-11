@@ -2,23 +2,26 @@
 
 ## Information hierarchy
 
-Normal interaction needs conversation, active profile/tools, draft, and effective
-permission mode. Full working directory, mode, context, OpenRouter credits and
-model share one status row when width permits.
-Conversation and input should dominate. No new borders, badges, panels or icons.
+Normal interaction needs conversation, active profile/tools, and draft. Full
+working directory, context, OpenRouter credits and model share one status row
+when width permits. Conversation and input should dominate. No new borders,
+badges, panels or icons.
 
-Blocked writes, invalid policy and context pressure matter when present. Keep
-those messages adjacent to input, with explicit reason and next action. Color
-supplements words: context pressure uses warning; invalid state and blocked
-execution use error. Each message owns its color, so an unrelated urgent
-condition cannot recolor it. Permission mode uses accent text; session identity
-and detailed metrics use muted rather than dim text. Existing Pi theme roles
-adapt to light/dark themes. Narrow detailed footers retain warning/error color
-when clipped.
+Context pressure matters when present. Keep that message adjacent to input, with
+explicit reason and next action. Color supplements words: context pressure uses
+warning/error. Each message owns its color, so an unrelated urgent condition
+cannot recolor it. The model leads the status row in the yellow accent and the
+thinking level rides the heat ramp (`thinking*` tokens: ash → ember → orange →
+white-hot as effort rises); session identity and detailed metrics use muted
+rather than dim text. Existing Pi theme roles adapt to light/dark themes.
+Narrow detailed footers retain warning/error color when clipped.
+
+There is no permission-mode segment: the extension enforces nothing, so there
+is nothing to report.
 
 Full paths, branch, session name, token/cache totals, cost, thinking level and
 draft/context counters are inspectable through `/control-ui details`. Return
-with `/control-ui minimal`. `/context`, `/mode` and `/effort` still work.
+with `/control-ui minimal`. `/context` and `/effort` still work.
 The old idle counters and repeated context labels competed with conversation;
 they no longer occupy the default view. Detailed mode retains the legacy layout.
 
@@ -55,20 +58,22 @@ use available terminal width and clip only at the actual viewport edge.
 ```text
  ~/x/y                                  <- cwd row, directly above the editor
  Context ~76% estimated — /compact
- Execute (attended)  ·  ctx 1%  ·  OpenRouter · $22.16  ·  model-name  ·  alt+h help
+ model-name · thinking high  ·  ctx 1%  ·  95% cache  ·  OpenRouter · $22.16  ·  alt+h help
  LSP Active: typescript
 ```
 
 The working directory is a yellow-accent widget row above the editor (`aboveEditor`),
 not a status-row segment, so it survives every terminal width; when the path
-does not fit, the row keeps its tail (`…/project`). Context/provider/cost and
-model are muted in the status row; mode uses accent; the context percentage
-turns warning/error at 75%/90%. The model sits beside the provider metadata
-rather than at the far right. On narrow terminals the status row sheds
-low-value segments before clipping — help hint and cache rate, then credits,
-then context — so the loaded model stays visible, and only a model wider than
-the viewport itself is clipped. Attention text wraps on the
-grid, preserving reasons and commands. Other extensions retain their own status.
+does not fit, the row keeps its tail (`…/project`). The model name and thinking
+level sit at the far LEFT of the status row, because that is what the user reads
+first; the model is yellow, the level is heat-coloured, the balance and its Δ
+take the accent role, and context/cache stay muted so the row never competes
+with conversation. The context percentage turns warning/error at 75%/90%. On
+narrow terminals the status row sheds low-value segments before clipping — help
+hint and cache rate, then credits, then context — so the loaded model is the
+last thing left, and only a model wider than the viewport itself is clipped.
+Attention text wraps on the grid, preserving reasons and commands. Other
+extensions retain their own status.
 The exact idle message `LSP Inactive` is hidden in minimal view and remains
 available in details; active and error statuses stay visible. Detailed mode
 (`/control-ui details`) keeps its legacy rows and uses available terminal width.
@@ -101,9 +106,8 @@ exceeds the cap a window of rows around the selection is shown).
 ╭──────────────────────────────────────────╮
 │ Control plane diagnostics (3)            │░
 │                                          │░
-│ ✗ Blocked: read before edit "write"      │░
-│ ◐ Advisor consult  T2                    │░
-│ ✓ Backup before edit /p/f.txt  T3        │░
+│ ✓ Bash command re-run in background T2   │░
+│ ✗ Backgrounding failed  T3               │░
 │                                          │░
 │ ↑↓ move · enter/esc close                │░
 ╰──────────────────────────────────────────╯░
@@ -128,36 +132,24 @@ Base Pi throws (and exits) on any rendered line wider than the terminal. Every
 custom `render(width)` in the extension returns lines passed through
 `clipLine`/`clipLines` (pi-tui `truncateToWidth`/`visibleWidth`, with a plain
 character fallback under the test harness): footer, header, context widget,
-the alt+h/ctrl+alt+t/alt+i modals and the attended/advisor dialog headers. Pure
+the alt+h/ctrl+alt+t/alt+i modals. Pure
 formatters in `ui.ts` stay width-unaware except `renderActiveTools` and
 `renderDiagnosticsPanel`, which bound every row by construction.
 
-## Keybind consent dialog and recorder
+## Modal dialogs
 
-Two `ctx.ui.custom` modals in `extensions/control-plane.ts` (pure logic in
-`src/control-plane/keybind-consent.ts`):
-
-- **Consent dialog** (first interactive session without a recorded decision,
-  or `/control-keys`): explains the reserved `shift+tab` conflict, offers
-  Claude-style / record-your-own / keep-Pi-defaults; keys `c`/`r`/`k`, `esc`
-  keeps Pi defaults. Every line is width-clipped with the shared cheat helper.
-- **Key recorder**: shows the live capture (`Recorded: <key>` or
-  `(none yet)`); any combo (parsed with pi-tui's `parseKey`) replaces the
-  capture, `enter` confirms, `esc` cancels. Unmodified keys are refused by the
-  pure validator, so the recorder never accepts an editor-breaking bind.
-
-The alt+h cheat sheet's mode-cycle line is parameterized
-(`renderHotkeyCheatsheet(modeCycleKeys)`) and reflects the recorded consent —
-`alt+p` alone until a decision claims more.
+The only `ctx.ui.custom` modals left are overlay panels: `alt+h` (hotkey cheat
+sheet), `ctrl+alt+t` (tool-profile picker), and `alt+i` (diagnostics). Each is
+width-clipped with the shared cheat helper and closes on any key or esc.
 
 ## Scope and verification
 
 Changes apply to `installFooter`, `installCwdWidget`, `installDraftCounter`,
 `/control-ui` in
 `extensions/control-plane.ts`, and `compactFooterState` in
-`src/control-plane/ui.ts`. Authorization, persistence and provider requests are
-unchanged. Native tool operations, cancellation and approval dialogs remain Pi's
-responsibility. Screenshot review identified competing bright input rails, a
+`src/control-plane/ui.ts`. Persistence and provider requests are unchanged.
+Tool permission, cancellation, and approval dialogs remain Pi's responsibility —
+the extension renders and never intercepts. Screenshot review identified competing bright input rails, a
 floating two-row header and redundant idle LSP status. The revised theme uses
 subtle violet thinking borders and one cell of native editor padding; the tool
 header fits one row when possible, and model identity aligns right in the footer.
@@ -182,6 +174,13 @@ amber (`#FFD166`) stays on syntax numbers, pink-red (`#FF719A`) marks errors,
 and mint (`#65F5B5`) marks success. Borders stay subdued. Semantic roles remain
 unchanged.
 
+Effort reads as heat. Pi's own `thinking*` tokens carry the ramp, so thinking
+borders and the footer level share one scale: `off` cold ash `#697792`,
+`minimal` `#8A3A2E`, `low` `#B8421C`, `medium` `#E05C16`, `high` `#FF8A1F`,
+`xhigh` `#FFC233`, `max` white-hot `#FFF3B0`. The values rise monotonically in
+luminance so the level is legible on a dark terminal and still readable under
+xhigh/max.
+
 Pi does not set the terminal's default background: use a dark background such as
 `#10121F` for unboxed conversation. Theme surfaces and HTML export use matching
 ink tones. This theme is intended for dark terminals; switch themes in `/settings`
@@ -190,8 +189,9 @@ when using a light terminal. Terminal configuration itself is unchanged.
 Pi's theme schema allows only its own color tokens (`additionalProperties:
 false`), and an unknown token makes the whole theme fail to load
 ("Theme not found"). The theme therefore defines no extension-specific accents;
-the footer/Todo code's stock-token fallbacks (`muted`, `dim`, `text`) supply those
-colors. `tests/theme.test.ts` validates the file against the installed Pi schema.
+the footer/Todo code's stock-token fallbacks (`warning`, `accent`, `thinking*`,
+`muted`, `dim`, `text`) supply those colors. A `muted` fallback is never used for
+an accent: it once greyed the model name out of the status row entirely. `tests/theme.test.ts` validates the file against the installed Pi schema.
 
 ## Context tools header
 
@@ -210,9 +210,9 @@ top of conversation and scrolls with it; it is not a pinned overlay.
 
 ## Directory, credits and diagnostics refinement
 
-The compact status line shows directory, mode, context percentage beside the
-OpenRouter balance and current-turn delta (`ctx 1% · OpenRouter · $22.16 · Δ
-−$0.08`), then the model (see "Status bar" above). `~` marks estimated context;
+The compact status line shows context percentage beside the OpenRouter balance
+and current-turn delta (`ctx 1% · OpenRouter · $22.16 · Δ −$0.08`), then the
+model (see "Status bar" above). `~` marks estimated context;
 an unprefixed value uses the last request's tokenizer count. Detailed view
 retains legacy token/cost metrics.
 

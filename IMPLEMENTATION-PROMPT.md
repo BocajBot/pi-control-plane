@@ -1,3 +1,10 @@
+> **Historical document.** This is the specification the first milestone was
+> built from. The enforcement layer it describes (modes, phase/autonomy, tool
+> policy, backups, sandboxing, remembered rules, thinking budget, keybind
+> consent) has since been **removed**: pi-control-plane is now an overlay that
+> never intercepts or gates tool calls. See `README.md` and
+> `docs/ARCHITECTURE.md` for current behavior. Do not implement from this file.
+
 # Build the Initial Pi Control Plane Extension
 
 You are working on a custom control-plane extension for the Pi coding agent.

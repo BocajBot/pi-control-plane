@@ -4,22 +4,18 @@
 ![Node](https://img.shields.io/badge/node-%E2%89%A522.6-339933?logo=node.js&logoColor=white)
 ![TypeScript](https://img.shields.io/badge/TypeScript-3178c6?logo=typescript&logoColor=white)
 
-A control-plane extension for the [Pi coding agent](https://github.com/earendil-works/pi-mono). It makes visible — and actually enforces — things that are normally invisible while an agent works:
+An overlay extension for the [Pi coding agent](https://github.com/earendil-works/pi-mono). It makes visible things that are normally invisible while an agent works — what the model can see (context files, skills, tools, system prompt, token usage) and what it is spending.
 
-1. **What the model can see** (context files, skills, tools, system prompt, token usage) — `/context`
-2. **What the model is allowed to do right now** (one merged setting: Plan / Manual / Accept / Auto) — `/mode`
-
-The central rule: **you can inspect and correct Pi's context before Pi is permitted to modify anything.** Enforcement is real — a mode that would only change a label is treated as a bug.
+**It is an overlay, not an enforcement layer.** The extension never intercepts, gates, prompts on, or rewrites a tool call. Tool permissions are entirely Pi's; no mode, policy, sandbox, or confirmation dialog is involved. What it does is render state: a footer, context inspection and editing, task and scratchpad persistence, model tooling, and diagnostics.
 
 ## Features
 
-- **Enforced modes** — Plan (read-only), Manual (confirm risky calls), Accept (auto-accept in-root edits), Auto (credential-path protection only). Fails closed: corrupted state restores as Plan, a broken policy file means read-only.
 - **Context inspection and editing** — `/context` summaries, diffs, verified source toggles, tool profiles, exact token recounts, and an nvim context editor (`ctrl+alt+e`) / send preview (`alt+s`).
-- **Edit safety** — read-before-edit, backup-before-edit, and a sensitive-path denylist.
-- **OS isolation (optional)** — `/bwrap` wraps allowed `bash` calls in bubblewrap with credential paths blanked.
 - **Model tooling** — typeahead `/models` picker (`alt+m`) with frecency, paging, and OpenRouter price badges; `/swap` temporary model switches that revert on a condition.
 - **Persistent work state** — top-right To-Do overlay, `/task add`, and a `/scratchpad` that survives `/compact`.
 - **Live usage** — footer with context %, OpenRouter balance, and live cost projection; per-turn timing ledger.
+- **Prefill progress** — `Working NN%` while a llama-swap model processes a long prompt.
+- **Diagnostics** — `alt+i` lists this session's overlay events (e.g. a bash command re-run as a background task).
 - **Local-first tools** — `local_web_search` (SearxNG) and `transcribe_audio` (local Whisper).
 
 ## Quick start
@@ -33,9 +29,14 @@ npm install
 pi install "$PWD"
 ```
 
-Then start `pi`, run `/context` to see what the model sees, and `/mode plan` to go read-only. Press `alt+h` for the hotkey cheat sheet.
+Then start `pi` and run `/context` to see what the model sees. Press `alt+h` for the hotkey cheat sheet.
 
-Optional extras each feature uses if present: [SearxNG](https://github.com/searxng/searxng) on `127.0.0.1:8888` (web search), [bubblewrap](https://github.com/containers/bubblewrap) (`/bwrap`, Linux), nvim or vim (context editor), llama-swap (exact token recounts), and a local Whisper service (`transcribe_audio`).
+Optional extras each feature uses if present: [SearxNG](https://github.com/searxng/searxng) on `127.0.0.1:8888` (web search), nvim or vim (context editor), llama-swap (exact token recounts and prefill progress), and a local Whisper service (`transcribe_audio`).
+
+With a llama-swap model, the working indicator reports prefill progress
+(`Working 42%`) drawn from llama-swap's own log stream. Set `LLAMA_SWAP_URL` when
+llama-swap is not on a default port; otherwise `127.0.0.1:8080` and `:9292` are
+probed once per session and the first that answers is reused.
 
 ## Contents
 
@@ -68,19 +69,15 @@ A backup of `settings.json` from before the first install exists at `~/.pi/agent
 
 ## Default behavior
 
-A genuinely fresh session (no prior control-plane state) opens in **Auto**:
+The extension holds no permissions and grants none. Every tool call is Pi's decision; this package only observes and renders.
 
-| Setting | Default | Meaning |
-|---|---|---|
-| Mode | **Auto** | No confirmations: edits, shell, unknown tools, and out-of-root targets run subject to credential-path protection and valid-policy checks |
+Persisted state is display context only: source toggles and the previous `/context` snapshot. If a saved session's state is malformed or an unknown schema, restoration falls back to empty defaults and the overlay simply starts clean — a corrupted session can never gain or lose tool power through it.
 
-The fail-closed path is separate: if a saved session's state exists but cannot be trusted (malformed, unknown schema), restoration falls back to **Plan** (read-only) — a corrupted session never silently gains edit power. If the policy file fails to load, Auto mode enforces read-only rather than permitting more.
-
-The default footer keeps directory, permissions and usage visible:
+The default footer keeps directory and usage visible:
 
 ```text
 cwd /work/pi-control-plane
-Auto                                    model-name
+model-name
 Context ~12.0% · OpenRouter $20.00 · Δ −$0.0021
 ```
 
@@ -88,10 +85,10 @@ The working directory is its own yellow row directly above the input editor, so
 it stays visible at any footer width and at every terminal size (its tail is
 kept: `…/project`). On narrow terminals the compact status row sheds the help
 hint and cache rate, then credits, then context, so the loaded model stays
-identifiable; only a model wider than the viewport is clipped. Invalid policy and context pressure appear only when
-relevant. Attention text wraps on narrow terminals. In the detailed footer the
-model aligns right and narrow stats are shortened rather than dropping it.
-Enabled sandbox, edited context and active extension statuses remain visible;
+identifiable; only a model wider than the viewport is clipped. Context pressure
+appears only when relevant. Attention text wraps on narrow terminals. In the
+detailed footer the model aligns right and narrow stats are shortened rather
+than dropping it. Edited context and active extension statuses remain visible;
 `LSP Inactive` moves to details. Native Pi tool progress and approval dialogs
 are unchanged.
 
@@ -118,7 +115,7 @@ Context warnings begin at 75%, urgent at 90%. Exact counts describe the last
 request; estimates retain `~` and an explicit label. Detailed draft counts are
 estimates (about four characters per token); added context uses the prospective
 count when available, then the last request, then Pi's estimate. Unknown counts
-remain unknown. `/context`, `/mode` and `/effort` retain their controls.
+remain unknown. `/context` and `/effort` retain their controls.
 
 See [TUI design](docs/TUI.md) for hierarchy, disclosure and state examples.
 
@@ -153,36 +150,6 @@ When context usage passes 75%, `/context` reminds you that Pi's built-in `/compa
 
 Persisted as its own session entry, the same way control-plane state is: excluded from LLM context, untouched by `/compact` (which only summarizes messages), and injected into the system prompt every turn so the model can actually see and use its own notes across a compaction that would otherwise have wiped that context. The control plane never writes, edits, or summarizes a note's text itself — it only stores what it is told and shows back what is there.
 
-### `/mode` — what is the model allowed to do right now?
-
-One merged setting (workflow stage and permissions used to be two separate settings — `/phase` and `/autonomy` — which allowed contradictory combos like Execute + Read-only; they are now one). Four modes, and `alt+p` (plus `shift+tab` or a custom key after keybind consent — see [Keybind consent](#keybind-consent-shifttab)) cycle them in this order:
-
-- `plan` — read-only. Every mutating tool blocked; reads (`read`, `grep`, `find`, `ls`, …) allowed under the sensitive-path denylist. Shell is blocked entirely — commands are never parsed to guess whether they are "safe" (pattern-level command filtering proved unreliable in practice; whole-tool denial is reliable). Plan doubles as the verification stage: read-only, framed for checking the work.
-- `manual` — changes allowed, **attended**: reads inside the project run freely; anything risky (writes, edits, shell, unknown tools, reads outside the project root) pops a confirmation dialog showing the tool, risk category, target/command, and whether it is inside the project root. Denying blocks the call. If no confirmation UI exists (e.g. print mode), risky calls are blocked — never silently allowed.
-- `accept` — execute + accept-edits: edits inside the project root apply without a confirm; everything else (out-of-root writes, shell, unknown tools) still confirms.
-- `auto` — full autonomy, no confirmations: only protected credential-pattern paths (`.env`, `.ssh`, `.aws`, etc. — `policy/default-policy.json`) are blocked; shell, unknown tools, and out-of-root targets run. If the policy file is missing or invalid, enforcement falls back to read-only. Every *allowed* mutating/shell call is logged as a diagnostic entry for later review (`alt+i`). See `docs/SECURITY.md` for the full reasoning.
-
-Old names keep working as aliases, never escalating permissions: `discuss`/`verify` → `plan`; `execute`/`execute-attended`/`attended`/`restricted`/`execute-restricted` → `manual`; `execute-auto`/`accept-edits`/`auto-accept` → `accept`; `unattended`/`execute-unattended` → `auto`. `sandboxed` degrades to the safest mode (`plan`) and prints: *"This mode provides Pi-level policy restrictions, not operating-system isolation. It is not a security sandbox."* The status bar never displays "Sandboxed". See `docs/SECURITY.md` for why this distinction matters.
-
-Sessions saved before the vocabulary collapsed restore safely: a legacy combination that has no direct mode (execute + restricted, execute + read-only) coerces to the safe read-only **Plan** — never to an edit mode (Execute + restricted restores as Plan, not Manual).
-
-### `/bwrap` — real OS-level isolation for `bash`, independent of `/mode`
-
-`/mode auto` is Pi-level policy only — no OS isolation, by its own admission. `/bwrap` is the actual OS-level isolation: when on, every `bash` call that `/mode`'s policy layer already allowed (or a human already confirmed) is additionally wrapped in [bubblewrap](https://github.com/containers/bubblewrap) — unprivileged Linux user namespaces — before it runs. The two are independent and stack: `/mode manual` (per-command confirmation) + `/bwrap on` (kernel-enforced containment of whatever gets confirmed) is a reasonable combination, not a redundant one.
-
-- `/bwrap` / `/bwrap status` — show whether the sandbox is on, whether networking is shared, and whether the `bwrap` binary is actually on `PATH`.
-- `/bwrap on` — enable. Refuses (with an error, not a silent no-op) if `bwrap` is not installed.
-- `/bwrap off` — disable (default).
-- `/bwrap network on` / `/bwrap network off` — allow or unshare networking for sandboxed commands (default off, same "safe by default" posture as everything else in this package).
-
-What the sandbox binds, every time, freshly resolved per call (see `sandboxOptionsFor` in `extensions/control-plane.ts`):
-
-- The project root — read-write. This is the entire point: code the agent may still modify.
-- Standard system directories (`/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/etc`, `/opt`) and `$HOME` — read-only, so interpreters, package managers, and toolchains under `$HOME` (nvm, cargo, a user pip install, …) resolve normally.
-- Credential paths from `policy/default-policy.json` (`denyPathSubstrings`, `denyPathBasenames`) — blanked inside `$HOME` (empty `tmpfs` over directories, `/dev/null` over files) so `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.pi/agent`, `~/.docker/config.json`, and friends are unreadable from inside the sandbox even though the rest of `$HOME` is bound in. This deliberately reuses the policy deny list rather than maintaining a second one that could drift. Cooperative `read` calls have one narrower exception: Pi may read its own installed package/config files under `~/.pi/agent`, while `auth.json` remains blocked. Sandboxed shell still sees the whole agent directory shadowed. See `docs/SECURITY.md` for remaining limits (basename patterns like a stray `.env` are only shadowed at `$HOME`'s top level, not everywhere on disk).
-
-Fails closed: if the sandbox is on and `bwrap` disappears from `PATH` mid-session, the `bash` call is blocked with an explicit reason rather than silently running unsandboxed.
-
 ## Hotkeys
 
 | Key | Action |
@@ -191,17 +158,15 @@ Fails closed: if the sandbox is on and `bwrap` disappears from `PATH` mid-sessio
 | `ctrl+alt+b` `ctrl+alt+b` | Move the running bash command to a **background task** (pi-background-tasks). Pi has no per-tool-call detach, so this aborts the foreground call — and with it the agent turn — and **re-runs the command from the beginning** as a task; side effects it already performed happen again. The first press only prints the warning, the second acts. Output then goes to the task log (`/logs <id>`), and the widget shows `background` |
 | `alt+c` | Toggle a context-preview widget above the editor |
 | `ctrl+alt+e` | Open the session context in **nvim** to view and edit it |
-| `alt+s` | **Send preview**: everything the next message will send — system prompt (with the auto-appended control-plane block shown read-only), full history, and your unsent draft — in nvim, editable |
+| `alt+s` | **Send preview**: everything the next message will send — system prompt (with the auto-appended scratchpad/To-Do blocks shown read-only), full history, and your unsent draft — in nvim, editable |
 | `ctrl+alt+t` | Tool-profile picker: modal with profile names in a left column (1/5 width) and, on the right, the selected profile's description over its tool list. ↑/↓ or j/k select, **enter** applies for this session only, **space** also saves it as the default for new sessions (written to `policy/profiles.json` as `defaultProfile`), esc closes; `*` marks the active profile, `(default)` the default one |
 | `ctrl+alt+r` | Reload Pi resources (same as `/reload`); refuses while Pi is busy |
 | `ctrl+alt+u` | Jump to Last User Prompt in fullscreen transcript (also `/last-prompt`); pauses output following |
-| `alt+p` | Cycle mode: Plan → Manual → Accept → Auto |
-| `shift+tab` | Same cycle as `alt+p` (Claude-Code-style) — **only after keybind consent**, see below |
 | `alt+m` | Model picker: typeahead with ↑↓ move, **PgUp/PgDn page**, enter select, **Ctrl+s select + save default**, esc close (also `/models`; `/models <query>` switches directly) |
-| `alt+i` | Diagnostics panel: a centered modal listing this session's diagnostic entries (declined reads, unattended action logs, verification events) |
+| `alt+i` | Diagnostics panel: a centered modal listing this session's overlay events (e.g. bash commands re-run as background tasks) |
 | `alt+h` | Hotkey cheat sheet as a centered modal (any key closes; `/hotkeys` lists everything) |
 
-`alt+s` is `ctrl+alt+e` plus two things: lines prefixed `#> ` show the control-plane state block exactly as it will be appended to the system prompt (read-only — edits to them are ignored), and a `DRAFT` section holds your unsent message — editing it rewrites the input box on save. Context edits behave identically to `ctrl+alt+e` (override, `Context edited`, `/context restore`).
+`alt+s` is `ctrl+alt+e` plus two things: lines prefixed `#> ` show the scratchpad and To-Do blocks exactly as they will be appended to the system prompt (read-only — edits to them are ignored), and a `DRAFT` section holds your unsent message — editing it rewrites the input box on save. Context edits behave identically to `ctrl+alt+e` (override, `Context edited`, `/context restore`).
 
 ### The context editor (`ctrl+alt+e`)
 
@@ -212,14 +177,6 @@ Fails closed: if the sandbox is on and `bwrap` disappears from `PATH` mid-sessio
 - `/context restore` removes the override. The footer shows `Context edited` while one is active.
 - The override lives in memory only: it does not survive quitting, `/reload`, or compaction (compaction invalidates it with a notification, since the conversation no longer lines up).
 - Malformed edits (broken markers, missing system-prompt section) are rejected whole — nothing half-applies.
-
-**Keybind consent (shift+tab):** Pi reserves `shift+tab` for cycling the thinking level and skips extension claims on it unless the user unbinds the action in `~/.pi/agent/keybindings.json`. This extension therefore **changes nothing without your explicit choice**. On the first interactive session it asks:
-
-- **Claude Code-style** — writes `"app.thinking.cycle": []` to `~/.pi/agent/keybindings.json` (preserving all other entries) and claims `shift+tab` for the mode cycle. Thinking level stays on `/effort`.
-- **Record my own key** — press any `ctrl`/`alt`/`super` combo (or f1–f12). Unmodified keys are refused (they would break editing). If the key currently drives a Pi action, you confirm exactly what happens: reserved Pi actions are unbound in `keybindings.json`; others keep their entries and the extension claim simply takes priority.
-- **Keep Pi defaults** — claims nothing; `alt+p` keeps cycling modes and `shift+tab` keeps cycling thinking level.
-
-The decision is stored in `~/.pi/agent/control-plane-keys.json`, so the prompt is asked once; `/control-keys` re-opens it anytime. Escapes cancel without recording. If a recorded unbind is later re-bound by hand, startup reports the drift but never auto-repairs it. Takes effect after `/reload` or a restart.
 
 ## Model picker (`alt+m` / `/models`)
 
@@ -280,7 +237,7 @@ segment while it is active.
 
 Lifecycle rules:
 
-- State is a session entry (same persistence as `/mode` state), so the swap
+- State is a session entry (same persistence pattern as the rest of the overlay's state), so the swap
   survives quit/reload: on restore it re-arms, and if the deadline elapsed
   while the session was closed it reverts immediately.
 - Manually changing the model (`/model`, `/models`, `alt+m`, model cycling)
@@ -298,53 +255,51 @@ The evaluator call is made directly from the extension via the provider's
 
 ## Web search (`local_web_search` tool)
 
-Registered directly by this package (no separate extension needed): searches the user's local searxng instance rather than a paid API. Classified as a read tool — available in every mode, never gated behind an execute stage, since it never mutates anything. Targets `http://127.0.0.1:8888` by default; override with the `PI_CONTROL_PLANE_SEARXNG_URL` environment variable if searxng runs elsewhere. If `typebox` (the parameter-schema library) is not resolvable in the current environment, the tool is silently not registered rather than failing extension load — same fallback pattern already used for the Pi SDK imports themselves.
+Registered directly by this package (no separate extension needed): searches the user's local searxng instance rather than a paid API. Read-only: it never mutates anything. Targets `http://127.0.0.1:8888` by default; override with the `PI_CONTROL_PLANE_SEARXNG_URL` environment variable if searxng runs elsewhere. If `typebox` (the parameter-schema library) is not resolvable in the current environment, the tool is silently not registered rather than failing extension load — same fallback pattern already used for the Pi SDK imports themselves.
 
 **Named `local_web_search`, not the more obvious `web_search`:** if you also have `pi-web-access` (or any other extension shipping a tool literally named `web_search`) installed, Pi's tool registry is a flat last-registered-wins map — there is no collision error and no picker the way colliding *command* names get one. A same-named tool from an extension that loads later in `packages` (`~/.pi/agent/settings.json`) would silently and completely replace this one; the model would never see it again, with no warning anywhere. Check `pi list` and grep for `registerTool` in anything else you install before assuming a new tool this package adds is actually reaching the model.
 
 ## Web access (`fetch_content` / `get_search_content` / `source_check`)
 
-pi-web-access's non-search tools provide what `local_web_search` deliberately does not: URL reading. `fetch_content` turns URLs (web pages, GitHub repos/PRs/issues, YouTube, PDFs) into readable markdown or text; `get_search_content` retrieves cached search results; `source_check` verifies sourcing. All three are classified as **read tools** in `tool-policy.ts` — available in every mode, never confirmation-gated, because they write nothing. `minimal` and `reading` ship with `local_web_search` + `fetch_content` enabled; the other two stay off by default (enable with `/context toggle tool:source_check` or a custom profile).
+pi-web-access's non-search tools provide what `local_web_search` deliberately does not: URL reading. `fetch_content` turns URLs (web pages, GitHub repos/PRs/issues, YouTube, PDFs) into readable markdown or text; `get_search_content` retrieves cached search results; `source_check` verifies sourcing. All three are read-only — they write nothing. `minimal` and `reading` ship with `local_web_search` + `fetch_content` enabled; the other two stay off by default (enable with `/context toggle tool:source_check` or a custom profile).
 
 One nuance the classification covers: `fetch_content` also accepts **local files** (a video or image path to analyze). A scheme-less `url` (or a `file://` one) is treated as a filesystem path target, so those reads go through the same canonicalization and credential-deny checks as the `read` tool — `fetch_content` with `url: ~/.env` is blocked in Auto exactly like `read` would be. Scheme-qualified remote URLs are not filesystem paths and get no path checks — fetching a remote page is the whole point.
 
 ## Example workflow
 
 ```text
-/context
-/mode plan
-/mode manual
-...
-/mode plan
+/context                 # what is the model seeing right now?
+/context toggle skill:some-skill
+/compact                 # pi's own compaction, once the window is tight
 ```
 
-Note: the mode controls what *tools* may do. It does not change the model or its thinking level. `plan` is both the planning and the verification stage.
+The extension reports and edits context; it does not decide what tools may do.
 
 ## What each file does
 
 | File | What it is |
 |---|---|
 | `extensions/control-plane.ts` | The extension entry point Pi loads. Pure wiring: registers commands, hotkeys, event hooks. The logic lives in `src/`. |
-| `src/control-plane/types.ts` | Shared type definitions and constants (modes, state shape). |
-| `src/control-plane/state.ts` | Safe defaults, validation, and restoration of saved state. A corrupted restore falls back to Plan + Read-only; a genuinely fresh session opens in Auto. |
-| `src/control-plane/tool-policy.ts` | The authorization engine: tool classification, path canonicalization, and the allow/confirm/block decision. |
+| `src/control-plane/types.ts` | Shared type definitions and constants (state shape, entry types). |
+| `src/control-plane/state.ts` | Defaults, validation, and restoration of saved overlay state (source toggles, previous snapshot). Malformed entries fall back to empty defaults. |
 | `src/control-plane/redaction.ts` | Pattern-based secret redaction applied before any context is displayed or hashed. |
 | `src/control-plane/context-snapshot.ts` | Builds the content-free context snapshot (names, counts, hashes — never raw content). |
 | `src/control-plane/context-diff.ts` | Compares two snapshots for `/context diff`. |
 | `src/control-plane/toggles.ts` | Verified excision of toggled-off sources from the system prompt. |
 | `src/control-plane/scratchpad.ts` | Structured working notes: validation, persistence/restoration, and rendering. Same patterns as `state.ts`, applied to its own entry type. |
-| `src/control-plane/sandbox.ts` | Bwrap command-line assembly and its own persisted on/off + network toggle. Pure: builds a command string, never spawns anything itself. Same patterns as `state.ts`/`scratchpad.ts`. |
 | `src/control-plane/model-picker.ts` | Pure model-picker logic: frecency ordering, usage IO, substring filtering, page-jump math, key classification. Wiring (SelectList modal, startup handler, `/models`, `alt+m`) lives in `extensions/model-picker.ts`. |
-| `src/control-plane/model-swap.ts` | Temporary model swap: `/swap` argument parsing, strict state validation/restoration (sandbox.ts pattern), deterministic condition math (prompts, minutes), the trusted-evaluator prompt/reply contract, and status rendering. Wiring (`pi.setModel`, hooks, timer, evaluator call) lives in `extensions/control-plane.ts`. |
+| `src/control-plane/model-swap.ts` | Temporary model swap: `/swap` argument parsing, strict state validation/restoration, deterministic condition math (prompts, minutes), the trusted-evaluator prompt/reply contract, and status rendering. Wiring (`pi.setModel`, hooks, timer, evaluator call) lives in `extensions/control-plane.ts`. |
 | `src/control-plane/turn-timing.ts` | Workload timing ledger: per-turn records (TTFT + total), cumulative totals, strict validation, compaction-safe restoration, footer and summary rendering. |
+| `src/control-plane/todo.ts` / `todo-store.ts` | To-Do state, overlay rendering, and workspace-scoped persistence. |
+| `src/control-plane/bash-stream.ts` | Bounded live bash-output capture and its widget renderer. |
 | `src/control-plane/websearch.ts` | Pure searxng client (injected fetch): URL building, response parsing, result formatting. No Pi imports. |
+| `src/control-plane/prefill-progress.ts` | Pure llama.cpp log parsing: incremental "prompt processing … progress = X.XX" extraction, `Working NN%` formatting, and the llama-swap base-URL candidates. Wiring (log stream, `setWorkingMessage`) lives in `extensions/prefill-progress.ts`. |
 | `src/control-plane/commands.ts` | Argument parsing for every command (so bad input handling is testable). |
-| `src/control-plane/keybind-consent.ts` | Consent-gated keybind claims: decision state IO (`control-plane-keys.json`), recorded-key validation, conflict detection against Pi's effective bindings, `keybindings.json` unbind-merge (fail-closed on malformed user files), drift detection. Wiring (consent dialog, key recorder, `/control-keys`) lives in `extensions/control-plane.ts`. |
-| `src/control-plane/ui.ts` | All text formatting: status line, summaries, denial messages, the injected state block. |
-| `policy/default-policy.json` | Auto (unattended) policy rules: denied path names/substrings, whether bash is allowed (default: no), out-of-root allowlist prefixes (default: none). Also the credential-path source of truth `/bwrap`'s `$HOME` shadowing reuses. Edit carefully — an invalid or old-schema file makes Auto enforce read-only. |
-| `tests/` | 356 unit and harness tests. Run with `npm test`. |
-| `docs/` | Architecture, security model, and testing guides. |
-| `IMPLEMENTATION-PROMPT.md` | The specification the first milestone was built from. Milestone 2 (unattended autonomy, web search, scratchpad, out-of-root allowlists) is documented in `docs/ARCHITECTURE.md`. |
+| `src/control-plane/ui.ts` | All text formatting: status line, summaries, context blocks, panels. |
+| `policy/profiles.json` | Tool profiles (named loadouts) and `alwaysDisabledTools`. No permission rules: a profile only sets which tools are active. |
+| `tests/` | Unit and harness tests. Run with `npm test`. |
+| `docs/` | Architecture, security model, TUI, and testing guides. |
+| `IMPLEMENTATION-PROMPT.md` | The specification the first milestone was built from (historical; it describes the since-removed enforcement layer). |
 
 ## Pi built-ins worth knowing alongside this
 
@@ -357,10 +312,8 @@ Note: the mode controls what *tools* may do. It does not change the model or its
 ## Current limitations
 
 - Chat-visible command output renders in interactive (TUI) mode only; in RPC/print modes command results surface as notifications where possible.
-- "Reason Pi says the tool is needed" in Attended confirmations shows `Unavailable` — Pi does not expose the model's rationale for a tool call.
 - Provider-payload length/hash appear only after the first LLM call of a session (the payload must be observed to be measured).
 - Secret redaction is pattern-based: it reduces risk, it does not guarantee detection of every secret.
-- Auto mode is policy enforcement inside Pi's process — **not** an operating-system sandbox (see `docs/SECURITY.md`).
 - `local_web_search` depends on a local searxng instance being reachable; if it is not, the tool returns a clear error string to the model rather than throwing, but there is no fallback search source (deliberately not a paid API — see `docs/ARCHITECTURE.md`).
 - Tool-name collisions across extensions are silent (last-registered-wins, no error) — unlike command-name collisions, which Pi disambiguates automatically. Verify with `pi list` + a grep for `registerTool` before assuming a newly added tool is actually reaching the model, especially after installing another extension.
 - Live behavior is validated headlessly by `node tests/smoke/rpc-smoke.mjs` (13 checks over pi's RPC mode against llama-swap); only TUI rendering of dialogs/widget and terminal hotkey delivery still need a human check. See `docs/TESTING.md`.
@@ -377,7 +330,7 @@ npm run patch-pi -- --check   # verify the installed-Pi /model pricing patch
 Before changing behavior, read the continuity contract below and
 [`AGENTS.md`](AGENTS.md).
 
-## Additions restored 2026-09-14 (control plane only, no harness)
+## Additions restored 2026-09-14 (overlay only, no harness)
 
 Cherry-picked from branch `harness-refactor-2026-09-14` without `pi-harness`:
 
@@ -385,19 +338,12 @@ Cherry-picked from branch `harness-refactor-2026-09-14` without `pi-harness`:
 - `generate_image` tool (2026-09-21: local Qwen-Image-2.1 via stable-diffusion.cpp `sd-server`
   behind llama-swap as `qwen-image`; `src/control-plane/imagegen.ts`; env
   `PI_CONTROL_PLANE_IMAGEGEN_URL` / `_MODEL` override the loopback target)
-- read-before-edit hard rule, backup-before-edit (pre-mutation snapshot, fails closed)
-- thinking-budget hard rule (anti-overexpansion): per-message thinking cap by level
-  (low 2k / medium 4k / xhigh 8k chars); over it the stream is aborted, audited, and a
-  one-line fix is sent; next 2 messages get 2x room; `/harness-thinking-budget on|off|status`
-  (`src/control-plane/thinking-budget.ts`)
-- reads free by default with a sensitive-path denylist; declined out-of-scope reads recorded
-- read-only shell default; Yes / No / Always on every confirm; "Always (remember)" rules that suppress repeat prompts
-- attended phase-switch dialog on phase-blocked mutating tools
-- auto mode (accept-edits), headless rules opt-in, shift+tab mode cycle, `/effort`
-- denial hints name `/mode`
+- `/effort` for the thinking level
 
-Code paths that key on harness tool names (`harness_delegate`, `harness_request_scope`, `pi_harness_bash`) are
-still present as string matches; without the harness extension they never fire.
+The enforcement layer that originally shipped alongside these (modes,
+tool-policy gating, read-before-edit, backup-before-edit, bwrap sandboxing,
+remembered rules, thinking budget, keybind consent) has been removed: this
+package is an overlay and never intercepts tool calls.
 
 ## Continuity contract — read before changing Pi
 
@@ -407,14 +353,14 @@ relevant source, tests, and `docs/` before changing Pi behavior.
 
 ### Custom surfaces
 
-- **Control plane:** `/mode`, `alt+p`, and — after explicit keybind consent —
-  `shift+tab` (or a recorded custom key) enforce Plan, Manual, Accept, and
-  Auto. `/control-keys` opens the consent dialog (Claude-style keybinds /
-  record your own / keep Pi defaults); without a recorded decision nothing is
-  overridden. `/context` exposes and controls injected context,
-  tool profiles, exact recounting, and edited-context restoration. `/bwrap`
-  provides optional OS isolation. `/harness-rules` manages remembered
-  confirmations. `/control-ui` selects minimal, details, or timing views.
+- **Control plane (overlay only):** `/context` exposes and controls injected
+  context, tool profiles, exact recounting, and edited-context restoration.
+  `/control-ui` selects minimal, details, or timing views. `/effort` sets the
+  thinking level. The extension must never register a `tool_call` handler that
+  returns a decision, rewrite a tool call's input, or add a mode/phase/
+  autonomy/policy/sandbox/keybind-consent surface back — that whole layer was
+  deliberately removed and `/mode`, `/bwrap`, `/harness-rules`,
+  `/harness-thinking-budget`, and `/control-keys` no longer exist.
 - **Persistent work state:** `/task add <text>` appends to the persistent task
   list, refreshes the overlay, and injects a model-visible update into the
   current session (steered into a running turn; otherwise included on the next
@@ -468,10 +414,19 @@ relevant source, tests, and `docs/` before changing Pi behavior.
   are part of model-visible API. Do not add a second `todo` or collide with
   another extension's tool name.
 - **TUI and live usage:** cyberpunk theme supplies readable editor/Working
-  state and a yellow cwd row above the editor; the To-Do widget and open-task
+  state, a yellow cwd row above the editor, and a status row that keeps its
+  colour on stock themes (the yellow model name and balance delta fall back to
+  stock `warning`/`accent` roles when a theme defines no extension tokens); the
+  To-Do widget and open-task
   bullets use stock token fallbacks because Pi 1.4 rejects extension-only theme
   tokens. Visible footer credits, live OpenRouter cost projection, context
-  counts, timing, diagnostics, and active-tool header remain.
+  counts, timing, diagnostics, and active-tool header remain. The status row
+  leads with the model name and heat-ramped thinking level (see TUI.md).
+- **Prefill progress:** `extensions/prefill-progress.ts` tails llama-swap's log
+  stream and shows `Working NN%` during prompt processing, restoring the plain
+  working message when generation starts. It must resolve the base URL from
+  `LLAMA_SWAP_URL` or the `8080`/`9292` candidates — a single hardcoded port
+  silently produced no progress on hosts that listen elsewhere.
 - **Session UX:** `ctrl+alt+e` edits context in nvim, `alt+s` previews next send,
   `alt+c` toggles context preview, `ctrl+alt+t` picks tool profiles,
   `ctrl+alt+r` reloads when idle, `alt+i` opens diagnostics, `alt+h` opens
@@ -481,8 +436,10 @@ relevant source, tests, and `docs/` before changing Pi behavior.
 
 ### Preservation rules
 
-- Preserve mode enforcement, credential-path protection, read-before-edit,
-  backup-before-edit, and fail-closed malformed-state handling.
+- Preserve overlay-only behavior: no tool-call interception, gating, or
+  rewriting. Preserve fail-closed malformed-state handling: an unreadable or
+  unknown-schema session entry falls back to empty defaults instead of leaking
+  garbage into the UI.
 - Preserve both model pickers: `/models` is extension-owned; `/model` is
   native Pi with installed-runtime price repair. A fix to one does not repair
   the other.

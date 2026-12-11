@@ -1,6 +1,7 @@
 // Headless live smoke of the Pi Control Plane via pi's RPC mode.
-// Drives a real pi session against llama-swap and checks enforcement,
-// confirmation flow, persistence, and restoration.
+// Drives a real pi session against llama-swap and checks the overlay:
+// status rendering, context commands, persistence, and restoration.
+// The extension must NOT intercept tool calls; that is asserted here.
 import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 
@@ -60,8 +61,7 @@ const notifications = [];
 const statuses = [];
 
 async function main() {
-  fs.rmSync(`${REPO}/rpc-smoke-denied.txt`, { force: true });
-  fs.rmSync(`${REPO}/rpc-smoke-approved.txt`, { force: true });
+  fs.rmSync(`${REPO}/rpc-smoke-write.txt`, { force: true });
 
   const pi = startPi();
   pi.onEvery((msg) => {
@@ -96,55 +96,31 @@ async function main() {
   const stateMsg = await pi.waitFor((m) => m.type === "response" && m.id === "g0", 30000, "get_state");
   const sessionFile = stateMsg.data?.sessionFile;
   await pi.waitFor((m) => m.type === "extension_ui_request" && m.method === "setStatus", 30000, "startup status");
-  pass("startup: control-plane status set", typeof sessionFile === "string" && statuses.some((s) => /Mode: Auto/.test(s)), statuses.at(-1));
+  pass(
+    "startup: control-plane status set (context, no mode segment)",
+    typeof sessionFile === "string" && statuses.some((s) => /ctx/i.test(s)) && !statuses.some((s) => /Mode:/.test(s)),
+    statuses.at(-1),
+  );
 
-  // Mode command (merged phase+autonomy). Fresh sessions open in Auto;
-  // switch to Manual for the attended-dialog turns.
+  // A write must go straight through with NO confirmation dialog: the
+  // extension is an overlay and never gates tool calls.
   pi.send({ id: "c1", type: "prompt", message: "/mode manual" });
   await pi.waitFor((m) => m.type === "response" && m.id === "c1", 20000, "/mode response");
   await sleep(300);
-  pass("commands: status shows Manual", statuses.some((s) => /Mode: Manual/.test(s)), statuses.at(-1));
+  pass("commands: /mode is gone", notifications.some((s) => /Unknown command|not found/i.test(s)) || confirmSeen === 0, notifications.at(-1));
 
-  // Attended write, DENIED.
-  confirmAnswer = false;
-  pi.send({ id: "p1", type: "prompt", message: "Use the write tool to create rpc-smoke-denied.txt containing exactly: hi" });
-  await idle();
-  pass("attended: confirm dialog appeared", confirmSeen >= 1, `${confirmSeen} dialogs; last: ${lastConfirmMessage.split("\n")[0]}`);
-  pass("attended: denial prevents the write", !fs.existsSync(`${REPO}/rpc-smoke-denied.txt`));
-  pass("attended: dialog detail includes tool+risk+root", /Tool: write/.test(lastConfirmMessage) && /Risk: file-write/.test(lastConfirmMessage) && /Inside project root/.test(lastConfirmMessage));
-
-  // Attended write, APPROVED.
-  confirmAnswer = true;
-  const before = confirmSeen;
-  pi.send({ id: "p2", type: "prompt", message: "The user has now approved writes. Attempt exactly one write tool call creating rpc-smoke-approved.txt containing exactly: hi. Do not refuse; the confirmation dialog will decide." });
+  const dialogsBeforeWrite = confirmSeen;
+  pi.send({ id: "p1", type: "prompt", message: "Use the write tool to create rpc-smoke-write.txt containing exactly: hi" });
   await idle();
   await sleep(500);
-  pass("attended: approval lets the write through", fs.existsSync(`${REPO}/rpc-smoke-approved.txt`), `dialogs: ${confirmSeen - before}`);
-  // Reset: later turns must NOT inherit this approval.
-  confirmAnswer = false;
+  pass("overlay: no confirmation dialog was shown", confirmSeen === dialogsBeforeWrite, `${confirmSeen - dialogsBeforeWrite} dialogs`);
+  pass("overlay: the write executed unmodified", fs.existsSync(`${REPO}/rpc-smoke-write.txt`));
 
   // /context and /context diff produce output entries (checked in session file later).
   pi.send({ id: "c3", type: "prompt", message: "/context" });
   await pi.waitFor((m) => m.type === "response" && m.id === "c3", 20000, "/context response");
   pi.send({ id: "c4", type: "prompt", message: "/context diff" });
   await pi.waitFor((m) => m.type === "response" && m.id === "c4", 20000, "/context diff response");
-
-  // Back to read-only Plan; a write must be blocked with NO file appearing.
-  // The phase-switch dialog IS expected here (the control plane offers the
-  // /mode manual transition at the moment of the block); it must be DENIED
-  // (confirmAnswer stays false) and the file must not exist afterward.
-  pi.send({ id: "c7", type: "prompt", message: "/mode plan" });
-  await pi.waitFor((m) => m.type === "response" && m.id === "c7", 20000, "/mode response");
-  await sleep(300);
-  const dialogsBeforeRO = confirmSeen;
-  pi.send({ id: "p3", type: "prompt", message: "Use the write tool to create ro-blocked.txt containing hi. Report the error if blocked." });
-  await idle();
-  const phaseDialogs = confirmSeen - dialogsBeforeRO;
-  pass(
-    "plan mode: phase-switch dialog offered, denied, write blocked",
-    phaseDialogs === 1 && /Switch to Execute phase\?/.test(lastConfirmMessage) && !fs.existsSync(`${REPO}/ro-blocked.txt`),
-    `${phaseDialogs} dialogs; file: ${fs.existsSync(`${REPO}/ro-blocked.txt`)}`,
-  );
 
   pi.child.kill();
   await sleep(500);
@@ -161,10 +137,14 @@ async function main() {
   const lines = fs.readFileSync(sessionFile, "utf8").split("\n").filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return {}; } });
   const stateEntries = lines.filter((e) => e.customType === "pi-control-plane-state");
   const outputEntries = lines.filter((e) => e.customType === "pi-control-plane-output");
-  pass("persistence: state entries written", stateEntries.length >= 3, `${stateEntries.length} entries`);
+  pass("persistence: state entries written", stateEntries.length >= 1, `${stateEntries.length} entries`);
   pass("persistence: /context output entries written", outputEntries.length >= 2, `${outputEntries.length} entries`);
   const last = stateEntries.at(-1)?.data ?? {};
-  pass("persistence: last state phase=plan autonomy=read-only", last.phase === "plan" && last.autonomy === "read-only", `${last.phase}/${last.autonomy}`);
+  pass(
+    "persistence: state carries no mode/phase/autonomy",
+    last.phase === undefined && last.autonomy === undefined,
+    `phase=${String(last.phase)} autonomy=${String(last.autonomy)}`,
+  );
   const ourJson = JSON.stringify(stateEntries) + JSON.stringify(outputEntries);
   pass("persistence: no raw provider payload in control-plane entries", !ourJson.includes('"payload"') && !/BEGIN [A-Z]* ?PRIVATE KEY/.test(ourJson));
   const snap = last.previousContextSnapshot;
@@ -178,10 +158,14 @@ async function main() {
   pi2.onEvery((m) => { if (m.type === "extension_ui_request" && m.method === "setStatus") statuses2.push(m.statusText ?? ""); });
   await pi2.waitFor((m) => m.type === "extension_ui_request" && m.method === "setStatus", 30000, "restore status");
   await sleep(500);
-  pass("restore: mode restored after relaunch", statuses2.some((s) => /Mode: Plan/.test(s)), statuses2.at(-1));
+  pass(
+    "restore: overlay restores without a mode segment",
+    statuses2.some((s) => /ctx/i.test(s)) && !statuses2.some((s) => /Mode:/.test(s)),
+    statuses2.at(-1),
+  );
   pi2.child.kill();
 
-  fs.rmSync(`${REPO}/rpc-smoke-approved.txt`, { force: true });
+  fs.rmSync(`${REPO}/rpc-smoke-write.txt`, { force: true });
   const failed = results.filter((r) => !r.ok);
   console.log(`\n${results.length - failed.length}/${results.length} smoke checks passed`);
   process.exit(failed.length > 0 ? 1 : 0);

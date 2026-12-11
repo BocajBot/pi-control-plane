@@ -1,26 +1,18 @@
 /**
- * Pure formatting for status lines, command output, denial messages, and the
- * per-turn instruction injection block. No Pi imports, no I/O.
+ * Pure formatting for status lines and command output. No Pi imports, no I/O.
  *
  * "Observed" vs "Unavailable" vs "Inferred" labeling happens here: values the
  * runtime could not obtain are printed as "Unavailable", never invented.
  */
 
 import type {
-  Autonomy,
   ContextSnapshot,
-  ControlPlaneState,
-  Phase,
   SnapshotDiff,
   SnapshotItem,
-  ToolDecision,
 } from "./types.ts";
 
 export const SENSITIVE_OUTPUT_WARNING =
   "Detailed context may contain sensitive project information. Known credential patterns have been redacted, but redaction cannot be guaranteed to identify every secret.";
-
-export const SANDBOX_ALIAS_WARNING =
-  "This mode provides Pi-level policy restrictions, not operating-system isolation. It is not a security sandbox.";
 
 /** Limits applied to rendered output and injected instructions. */
 export const LIMITS = {
@@ -28,24 +20,6 @@ export const LIMITS = {
   outputLines: 400,
   fullPromptPreview: 12000,
 };
-
-/**
- * One capitalized label for the merged mode setting: Plan, Manual, Accept, or
- * Auto. Any combo without a mode - execute+restricted, execute+read-only, or a
- * non-execute phase with elevated autonomy - reads honestly as the safe
- * read-only Plan. Auto (execute + unattended) keeps its gate annotations.
- */
-export function displayMode(phase: Phase, autonomy: Autonomy, policyValid: boolean): string {
-  if (phase === "execute") {
-    if (autonomy === "attended") return "Manual";
-    if (autonomy === "auto") return "Accept";
-    if (autonomy === "unattended") {
-      if (!policyValid) return "Auto — policy invalid, enforcing read-only";
-      return "Auto";
-    }
-  }
-  return "Plan";
-}
 
 /** Token counts formatted the way pi's built-in footer formats them. */
 export function formatTokenCount(count: number): string {
@@ -175,40 +149,23 @@ export function formatContextWarning(
     : `Context ${pct}% full by the model's own tokenizer (${counts}). Consider /compact soon; pi's own meter may show a different number.`;
 }
 
-export function formatStatus(
-  state: ControlPlaneState,
-  contextPercent: number | null,
-  policyValid: boolean,
-  sandboxLabel: string = "",
-): string {
-  const ctx =
-    contextPercent !== null ? `Context ${Math.round(contextPercent)}% full` : "Context unknown";
-  const sandbox = sandboxLabel.length > 0 ? ` | ${sandboxLabel}` : "";
-  const mode = displayMode(state.phase, state.autonomy, policyValid);
-  return `Mode: ${mode} | ${ctx}${sandbox}`;
+export function formatStatus(contextPercent: number | null): string {
+  return contextPercent !== null ? `Context ${Math.round(contextPercent)}% full` : "Context unknown";
 }
 
-/** Minimal presentation only. Authorization still comes from tool-policy.ts. */
+/** Attention rows for the compact footer: context-pressure warnings only. */
 export function compactFooterState(
-  state: ControlPlaneState,
-  policyValid: boolean,
   contextPercent: number | null,
   exactContext: boolean,
-): { mode: string; attention: { text: string; color: "accent" | "warning" | "error" }[] } {
+): { attention: { text: string; color: "accent" | "warning" | "error" }[] } {
   const attention: { text: string; color: "accent" | "warning" | "error" }[] = [];
-  const invalid = state.phase === "execute" &&
-    (state.autonomy === "restricted" || state.autonomy === "unattended") && !policyValid;
-  if (invalid) attention.push({ text: "Read-only: policy invalid — /mode", color: "error" });
   if (contextPercent !== null && contextWarningLevel(contextPercent) !== null) {
     attention.push({
       text: `Context ${exactContext ? "" : "~"}${Math.round(contextPercent)}%${exactContext ? " at last request" : " estimated"} — /compact`,
       color: contextWarningLevel(contextPercent) === "urgent" ? "error" : "warning",
     });
   }
-  return {
-    mode: invalid ? "Read-only" : displayMode(state.phase, state.autonomy, policyValid),
-    attention,
-  };
+  return { attention };
 }
 
 function unavailable(value: string | number | null | undefined): string {
@@ -246,8 +203,6 @@ export function renderContextSummary(
   lines.push(`Prompt templates (${templates.length}):`);
   for (const t of templates) lines.push(`  ${t.name}`);
   lines.push(`Active tools (${snapshot.tools.length}): ${snapshot.tools.join(", ") || "Unavailable"}`);
-  lines.push("");
-  lines.push(`Mode:            ${displayMode(snapshot.phase, snapshot.autonomy, true)}`);
   lines.push("");
   lines.push(
     `System prompt:   ${unavailable(snapshot.systemPromptLength)} chars, sha256 ${shortHash(snapshot.systemPromptHash)} (redacted view)`,
@@ -322,54 +277,8 @@ export function renderSources(snapshot: ContextSnapshot): string[] {
   return lines;
 }
 
-export function formatDenial(decision: ToolDecision, toolName: string): string {
-  const parts = [
-    `[control plane] Blocked tool "${toolName}" (${decision.riskCategory}).`,
-    `Rule: ${decision.rule}.`,
-    decision.reason,
-  ];
-  if (decision.hint) parts.push(decision.hint);
-  return parts.join(" ");
-}
-
 function truncate(text: string, max: number): string {
   return text.length > max ? text.slice(0, max - 1) + "…" : text;
-}
-
-/**
- * Build the per-turn control-plane block appended to the system prompt.
- * Ephemeral: recomputed every turn, never persisted, never duplicated.
- */
-export function buildInjectionBlock(state: ControlPlaneState, policyValid: boolean): string {
-  const lines: string[] = [];
-  lines.push("[PI CONTROL PLANE]");
-  lines.push("");
-  lines.push(`Mode: ${displayMode(state.phase, state.autonomy, policyValid)}`);
-  lines.push(
-    state.phase === "execute"
-      ? state.autonomy === "restricted" && policyValid
-        ? "Mutating tools are policy-enforced: project-root writes only, credential paths and shell blocked."
-        : state.autonomy === "unattended" && policyValid
-          ? "No human reviews calls in real time: only protected credential-pattern paths are blocked; shell, unknown tools and out-of-root targets are allowed. Every allowed mutating or shell call is logged for later review."
-          : state.autonomy === "auto"
-            ? "File writes and edits inside the project root apply without asking. Shell, deletion, writes outside the root, protected paths and harness tools still require user confirmation."
-            : state.autonomy === "attended"
-              ? "Risky tool calls (writes, shell, out-of-root reads) require user confirmation."
-              : "Mutating tools are blocked in this mode."
-      : "Mutating tools are blocked in this mode.",
-  );
-  lines.push("");
-  lines.push("Behavioral requirements:");
-  lines.push("- Obey the active mode's restrictions.");
-  lines.push("- Distinguish observations, inferences, assumptions, and recommendations.");
-  lines.push(
-    "- Do not claim completion without verification evidence. A queued, pending, or blocked action is not a completed action and must never be described as done.",
-  );
-  let block = lines.join("\n");
-  if (block.length > LIMITS.injectionTotal) {
-    block = block.slice(0, LIMITS.injectionTotal) + "\n[TRUNCATED]";
-  }
-  return block;
 }
 
 export interface ProfilePickerItem {
@@ -456,12 +365,7 @@ export function renderProfilePicker(
 }
 
 /** Cheat-sheet shown by the alt+h hotkey widget. Pure data, testable. */
-/**
- * The mode-cycle line reflects the consent state, not the intent: with no
- * recorded keybind consent only alt+p is claimed (shift+tab stays pi's
- * thinking-level cycle), so the caller passes the actual label.
- */
-export function renderHotkeyCheatsheet(modeCycleKeys = "alt+p"): string[] {
+export function renderHotkeyCheatsheet(): string[] {
   return [
     "Hotkeys — press any key to close",
     "",
@@ -472,7 +376,6 @@ export function renderHotkeyCheatsheet(modeCycleKeys = "alt+p"): string[] {
     "  ctrl+alt+e  view/edit session context in nvim (:wq apply, :q! cancel)",
     "  alt+s  send preview: everything the next message will send, editable, incl. your draft",
     "  ctrl+alt+t  tool-profile picker (enter: apply this session · space: set as default)",
-    `  ${modeCycleKeys}  cycle mode: Plan > Manual > Accept > Auto`,
     "  alt+i  diagnostics panel (session diagnostic log)",
     "  alt+h  this cheat sheet",
     "  ctrl+alt+r  reload Pi resources (when idle)",
@@ -488,7 +391,7 @@ export function renderHotkeyCheatsheet(modeCycleKeys = "alt+p"): string[] {
     "  ctrl+x     copy last assistant message",
     "  escape     interrupt         ctrl+c  clear editor   ctrl+d  exit",
     "",
-    "Commands: /context /mode /hotkeys /compact /new",
+    "Commands: /context /effort /compact /new",
   ];
 }
 
@@ -504,19 +407,6 @@ export const USAGE = {
     "  /context profile  — list tool profiles; /context profile <name> applies one",
     "                      (\"all\" re-enables every tool; edit policy/profiles.json to define profiles)",
     "  /context recount  — re-count the last provider request with the model's own tokenizer",
-  ],
-  mode: [
-    "Usage: /mode [plan|manual|accept|auto]",
-    "  plan    — read-only: talk and plan; every mutating tool blocked, reads allowed",
-    "  manual  — changes allowed; risky operations ask for confirmation",
-    "  accept  — file edits inside the project root apply without asking; shell,",
-    "            deletion, writes outside the root, protected paths and harness",
-    "            tools still confirm (accept-edits)",
-    "  auto    — full autonomy for running unattended: only protected credential",
-    "            paths are blocked; shell, unknown tools and out-of-root writes run",
-    "            without confirmations, each logged as a diagnostic entry for review",
-    "  (legacy names still work: discuss/verify -> plan, execute -> manual,",
-    "   execute-restricted -> manual, execute-unattended -> auto)",
   ],
 };
 

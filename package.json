@@ -3,9 +3,10 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Control plane extension for the Pi coding agent: inspect effective context and enforce workflow-mode tool policies.",
+  "description": "Overlay extension for the Pi coding agent: inspect and edit effective context, track tasks, and show live usage. Never intercepts or gates tool calls.",
   "pi": {
-    "extensions": ["./extensions/control-plane.ts", "./extensions/model-picker.ts", "./extensions/prefill-progress.ts", "./extensions/last-user-prompt.ts"],
+    "extensions": ["./extensions/control-plane.ts", "./extensions/model-picker.ts", "./extensions/prefill-progress.ts",
+      "./extensions/compaction-progress.ts", "./extensions/last-user-prompt.ts"],
     "skills": ["./skills"],
     "themes": ["./.pi/themes/pi-cyberpunk.json"]
   },

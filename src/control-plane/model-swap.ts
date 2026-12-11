@@ -4,7 +4,7 @@
  * the original once a user-defined condition is met.
  *
  * This module is pure: no Pi imports, no filesystem, no network (same layering
- * as sandbox.ts/scratchpad.ts). It owns argument parsing, strict state
+ * as scratchpad.ts). It owns argument parsing, strict state
  * validation, session-entry restoration, the deterministic condition checks
  * (prompt counts, minute deadlines), the trusted-evaluator prompt/reply
  * contract for free-text conditions, and status rendering. The wiring (command
@@ -95,7 +95,7 @@ export function parseSwapCommand(args: string): ParsedSwapCommand {
   };
 }
 
-// ---- validation / restoration (same posture as sandbox.ts) ----
+// ---- validation / restoration (same posture as scratchpad.ts) ----
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -164,7 +164,7 @@ export interface SwapEntryLike {
   data?: unknown;
 }
 
-/** Walk-backward-take-first-valid, same as state.ts/sandbox.ts restoration.
+/** Walk-backward-take-first-valid, same as state.ts/scratchpad.ts restoration.
  * An inactive (cancelled/reverted) entry is a valid final answer, not a
  * malformed one: it means the swap was deliberately ended. */
 export function restoreSwapFromEntries(

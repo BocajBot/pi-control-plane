@@ -18,15 +18,21 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import {
   createPrefillProgressParser,
   formatWorkingMessage,
+  swapBaseCandidates,
 } from "../src/control-plane/prefill-progress.ts";
 
-const SWAP_BASE = process.env.LLAMA_SWAP_URL ?? "http://127.0.0.1:9292";
+const SWAP_BASES = swapBaseCandidates(process.env.LLAMA_SWAP_URL);
+/** A closed port must fail fast, not after the kernel's TCP timeout. */
+const PROBE_TIMEOUT_MS = 1000;
 
 export default function (pi: ExtensionAPI) {
   let abort: AbortController | null = null;
   // True while the working message carries a prefill % for the current LLM
   // call; cleared when generation starts or the turn ends.
   let percentShown = false;
+  // First base URL that answered with a log stream; re-probed when it stops
+  // answering (llama-swap restarted on another port).
+  let resolvedBase: string | null = null;
 
   const stopStream = () => {
     abort?.abort();
@@ -52,14 +58,54 @@ export default function (pi: ExtensionAPI) {
     abort = ac;
     const parser = createPrefillProgressParser();
 
-    void (async () => {
+    /**
+     * Probe each candidate base for llama-swap's /logs endpoint and remember
+     * the first that answers. Probes carry their own short timeout so a closed
+     * port cannot stall the turn's working indicator; the stream itself is
+     * opened separately on the turn's abort signal, because a probe deadline
+     * left attached to the response would abort the stream mid-prefill.
+     */
+    const resolveBase = async (): Promise<string | null> => {
+      if (resolvedBase !== null) return resolvedBase;
+      for (const base of SWAP_BASES) {
+        try {
+          const res = await fetch(`${base}/logs`, {
+            signal: AbortSignal.any([ac.signal, AbortSignal.timeout(PROBE_TIMEOUT_MS)]),
+          });
+          await res.body?.cancel?.();
+          if (res.ok) {
+            resolvedBase = base;
+            return base;
+          }
+        } catch {
+          if (ac.signal.aborted) return null;
+        }
+      }
+      return null;
+    };
+
+    const openStream = async (base: string): Promise<ReadableStream<Uint8Array> | null> => {
       try {
         const res = await fetch(
-          `${SWAP_BASE}/logs/stream/${encodeURIComponent(model.id)}?no-history`,
+          `${base}/logs/stream/${encodeURIComponent(model.id)}?no-history`,
           { signal: ac.signal },
         );
-        if (!res.ok || !res.body) return;
-        const reader = res.body.getReader();
+        if (res.ok && res.body) return res.body;
+      } catch {
+        if (ac.signal.aborted) return null;
+      }
+      // The cached base stopped serving logs (restart on another port).
+      resolvedBase = null;
+      return null;
+    };
+
+    void (async () => {
+      try {
+        const base = await resolveBase();
+        if (base === null) return;
+        const body = await openStream(base);
+        if (body === null) return;
+        const reader = body.getReader();
         const decoder = new TextDecoder();
         for (;;) {
           const { done, value } = await reader.read();

@@ -1,12 +1,11 @@
 /**
  * Pi Control Plane — extension entry point.
  *
- * Registers the /context, /phase, and /autonomy commands,
- * the tool-authorization hook, per-turn state injection, session persistence,
- * the footer status segment, and three hotkeys (alt+c context preview,
- * alt+p phase cycle, alt+a autonomy cycle).
+ * A pure overlay for Pi: footer status, context inspection and editing,
+ * To-Do and scratchpad state, model tooling, diagnostics, and session
+ * persistence. It never intercepts, gates, or rewrites tool calls.
  *
- * All decision logic lives in ../src/control-plane/ and is unit-tested
+ * All presentation logic lives in ../src/control-plane/ and is unit-tested
  * without Pi. This file is wiring only.
  */
 
@@ -22,18 +21,15 @@ import {
   swapStatusSegment,
 } from "../src/control-plane/model-swap.ts";
 import { SWAP_ENTRY_TYPE, SWAP_SCHEMA_VERSION, type SwapState } from "../src/control-plane/types.ts";
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import type {
-  BashToolCallEvent,
   ExtensionAPI,
   ExtensionCommandContext,
   ExtensionContext,
-  ToolCallEvent,
-  ToolResultEvent,
 } from "@earendil-works/pi-coding-agent";
 
 import {
@@ -66,27 +62,7 @@ import {
   writeWorkspaceTodo,
 } from "../src/control-plane/todo-store.ts";
 import {
-  agentConfigDir,
-  applyUnbinds,
-  canonicalizeKeyId,
-  consentDrift,
-  effectiveBindings,
-  findOccupantActions,
-  type KeybindConsent,
-  OWN_EXTENSION_SHORTCUTS,
-  planUnbinds,
-  readConsent,
-  CONSENT_FILE,
-  readKeybindingsConfig,
-  validateRecordedKey,
-  writeConsent,
-  writeKeybindingsConfig,
-} from "../src/control-plane/keybind-consent.ts";
-
-import {
-  parseBwrapArgs,
   parseContextArgs,
-  parseModeArgs,
   parseScratchpadArgs,
   parseTaskArgs,
 } from "../src/control-plane/commands.ts";
@@ -104,12 +80,6 @@ import { buildSnapshot, sha256 } from "../src/control-plane/context-snapshot.ts"
 import { redactSecrets } from "../src/control-plane/redaction.ts";
 import { resolveModelArgument } from "../src/control-plane/model-picker.ts";
 import {
-  buildSandboxedCommand,
-  describeSandbox,
-  emptySandboxState,
-  restoreSandboxFromEntries,
-} from "../src/control-plane/sandbox.ts";
-import {
   addNote,
   clearScratchpad,
   emptyScratchpad,
@@ -121,12 +91,8 @@ import {
 } from "../src/control-plane/scratchpad.ts";
 import {
   type CustomEntryLike,
-  cycleMode,
   defaultState,
-  type Mode,
-  modeOf,
   restoreFromEntries,
-  stateForMode,
 } from "../src/control-plane/state.ts";
 import { applyContextFileToggles, replaceSkillsBlock, toggleName } from "../src/control-plane/toggles.ts";
 import {
@@ -146,35 +112,6 @@ import {
   type TokenCountResult,
 } from "../src/control-plane/token-counter.ts";
 import {
-  canonicalizePath,
-  classifyTool,
-  evaluateToolCall,
-  riskCategoryFor,
-  validatePolicy,
-  type PathOps,
-} from "../src/control-plane/tool-policy.ts";
-import {
-  defaultBackupRoot,
-  planBackup,
-  resolveNonCollidingPath,
-} from "../src/control-plane/backup.ts";
-import {
-  initialThinkingState,
-  onAssistantMessageStart,
-  overexpansionFix,
-  recordThinking,
-  thinkingBudgetFor,
-} from "../src/control-plane/thinking-budget.ts";
-import { isSensitiveReadTarget, type SensitiveReadExtra } from "../src/control-plane/sensitive-paths.ts";
-import {
-  addRule,
-  emptyRules,
-  matchRule,
-  removeRule,
-  renderRulesList,
-  restoreRulesFromEntries,
-} from "../src/control-plane/rules.ts";
-import {
   applyBashOutput,
   backgroundTaskName,
   type BashStreamState,
@@ -186,13 +123,10 @@ import {
   startBashStream,
 } from "../src/control-plane/bash-stream.ts";
 import {
-  buildInjectionBlock,
   contextWarningLevel,
   compactFooterState,
-  displayMode,
   formatAddedContext,
   formatContextWarning,
-  formatDenial,
   formatDraftCounter,
   formatCacheRates,
   formatFooterStats,
@@ -207,7 +141,6 @@ import {
   renderHotkeyCheatsheet,
   renderProfilePicker,
   renderSources,
-  SANDBOX_ALIAS_WARNING,
   SENSITIVE_OUTPUT_WARNING,
   USAGE,
 } from "../src/control-plane/ui.ts";
@@ -216,16 +149,10 @@ import {
   type ControlPlaneState,
   DIAGNOSTIC_ENTRY_TYPE,
   OUTPUT_ENTRY_TYPE,
-  type RestrictedPolicy,
-  SANDBOX_ENTRY_TYPE,
-  type SandboxState,
   SCRATCHPAD_ENTRY_TYPE,
   type ScratchpadState,
   type SnapshotItem,
   STATE_ENTRY_TYPE,
-  type ToolDecision,
-  RULES_ENTRY_TYPE,
-  type RememberedRulesState,
 } from "../src/control-plane/types.ts";
 import {
   DEFAULT_TRANSCRIPTION_BASE_URL,
@@ -288,9 +215,7 @@ interface TodoCompletionEntryData {
 /**
  * One-line render for a control-plane diagnostic entry. Kind-aware: renders
  * as the actual kind plus whatever subject it carries (a toolName, or a
- * target) - so any kind without a toolName field (e.g. a
- * read-out-of-scope-denied keyed by `target`, or an advisor-consult) still
- * shows something meaningful instead of a bare "?".
+ * target) so any kind still shows something meaningful instead of a bare "?".
  */
 export function formatDiagnosticLine(data: Record<string, unknown> | undefined): string {
   const kind = typeof data?.kind === "string" ? data.kind : "diagnostic";
@@ -314,7 +239,9 @@ export interface DiagnosticRow {
   at: string;
 }
 
-/** kind -> [glyph, tone, sentence-case label]. Unknown kinds render pending. */
+/** kind -> [glyph, tone, sentence-case label]. Unknown kinds render pending.
+ * The enforcement-era kinds are no longer emitted, but transcripts written by
+ * older builds still contain them, so they keep a readable label here. */
 const DIAGNOSTIC_LABELS: Record<string, [DiagnosticRow["glyph"], DiagnosticTone, string]> = {
   "blocked-read-before-edit": ["✗", "error", "Blocked: read before edit"],
   "blocked-thinking-overexpansion": ["✗", "error", "Blocked: thinking over budget"],
@@ -383,73 +310,6 @@ export function buildDiagnosticEntry(
   return container;
 }
 
-/**
- * Terminal-safe width for a confirm-dialog body line. Base pi renders a dialog
- * body line-for-line and its top-level doRender THROWS (uncaughtException, pi
- * exits) if any rendered line exceeds the terminal width, so every body line
- * must be clamped to fit. The margin covers the dialog box's own chrome/indent.
- */
-export function safeDialogWidth(columns: number | undefined = process.stdout.columns): number {
-  return Math.max(24, (columns ?? 80) - 8);
-}
-
-/**
- * Truncate each line of a plain-text dialog body to `maxWidth` visible columns
- * (unicode-aware, ellipsized), so no single line can overflow the terminal and
- * crash the renderer. Replaces the old fixed 200-char command cap, which
- * ignored the terminal width and the "Command: " prefix and so still produced
- * ~209-wide lines that crashed on any terminal narrower than that.
- */
-export function clampBodyLines(body: string, maxWidth: number): string {
-  return body
-    .split("\n")
-    .map((line) => {
-      const chars = Array.from(line);
-      return chars.length > maxWidth ? chars.slice(0, Math.max(1, maxWidth - 1)).join("") + "…" : line;
-    })
-    .join("\n");
-}
-
-/**
- * The body shown in an attended confirm dialog. Only prints fields that are
- * actually meaningful: the "Inside project root" line appears solely when a
- * target resolved to a boolean (a tool with no file target omits it rather than
- * printing "Unavailable"); a tool with neither a path nor a command says
- * "no file target" plainly. The permanently-unavailable "Model's stated reason"
- * line is gone - a field that is never available is noise in every confirm.
- * Every line is clamped to `maxWidth` so a long command or path can never
- * overflow the terminal and crash the renderer.
- */
-export function formatConfirmDetail(
-  args: {
-    toolName: string;
-    riskCategory: string;
-    path: string | null;
-    command: string | null;
-    insideRoot: boolean | null;
-    reason: string;
-  },
-  maxWidth: number = safeDialogWidth(),
-): string {
-  const { toolName, riskCategory, path, command, insideRoot, reason } = args;
-  const body = [
-    `Tool: ${toolName}`,
-    `Risk: ${riskCategory}`,
-    path !== null
-      ? `Target: ${path}`
-      : command === null
-        ? "Target: no file target"
-        : null,
-    command !== null ? `Command: ${command}` : null,
-    insideRoot !== null ? `Inside project root: ${insideRoot ? "yes" : "no"}` : null,
-    "",
-    reason,
-  ]
-    .filter((line): line is string => line !== null)
-    .join("\n");
-  return clampBodyLines(body, maxWidth);
-}
-
 export default async function controlPlaneExtension(pi: ExtensionAPI) {
   // Pi-provided modules are imported dynamically so the entry can also be
   // loaded by the unit-test harness outside of Pi. Inside Pi both imports
@@ -463,32 +323,13 @@ export default async function controlPlaneExtension(pi: ExtensionAPI) {
   let matchesKey: ((data: string, keyId: string) => boolean) | null = null;
   let visibleWidth: ((text: string) => number) | null = null;
   let truncateToWidth: ((text: string, width: number, ellipsis?: string) => string) | null = null;
-  // For the three-option attended dialog (Yes once / No / Always). Same
-  // dynamic-import-with-fallback posture as the tui imports below: null under
-  // the unit-test harness (where these packages are not resolvable), in which
-  // case the attended gate falls back to a plain yes/no confirm.
-  type SelectListItem = { value: string; label: string; description?: string };
-  interface SelectListLike {
-    onSelect?: (item: SelectListItem) => void;
-    onCancel?: () => void;
-    render(width: number): string[];
-    handleInput(data: string): void;
-    invalidate(): void;
-  }
-  let SelectListCtor:
-    | (new (items: SelectListItem[], maxVisible: number, theme?: unknown) => SelectListLike)
-    | null = null;
-  let getSelectListThemeFn: (() => unknown) | null = null;
   try {
     const piPkg = (await import("@earendil-works/pi-coding-agent")) as unknown as {
       formatSkillsForPrompt: typeof formatSkillsForPrompt;
-      getSelectListTheme?: () => unknown;
     };
     formatSkillsForPrompt = piPkg.formatSkillsForPrompt;
-    getSelectListThemeFn = piPkg.getSelectListTheme ?? null;
   } catch {
     formatSkillsForPrompt = null;
-    getSelectListThemeFn = null;
   }
   try {
     const tui = (await import("@earendil-works/pi-tui")) as unknown as {
@@ -499,7 +340,6 @@ export default async function controlPlaneExtension(pi: ExtensionAPI) {
       matchesKey: (data: string, keyId: string) => boolean;
       visibleWidth: (text: string) => number;
       truncateToWidth: (text: string, width: number, ellipsis?: string) => string;
-      SelectList?: typeof SelectListCtor;
     };
     Box = tui.Box;
     Text = tui.Text;
@@ -508,7 +348,6 @@ export default async function controlPlaneExtension(pi: ExtensionAPI) {
     matchesKey = tui.matchesKey;
     visibleWidth = tui.visibleWidth;
     truncateToWidth = tui.truncateToWidth;
-    SelectListCtor = tui.SelectList ?? null;
   } catch {
     Box = null;
     Text = null;
@@ -517,7 +356,6 @@ export default async function controlPlaneExtension(pi: ExtensionAPI) {
     matchesKey = null;
     visibleWidth = null;
     truncateToWidth = null;
-    SelectListCtor = null;
   }
   // Width invariant: base pi's doRender throws (and pi exits) on any rendered
   // line wider than the terminal, so every render(width) below returns lines
@@ -557,13 +395,6 @@ export default async function controlPlaneExtension(pi: ExtensionAPI) {
 
   let state: ControlPlaneState = defaultState();
   let scratchpad: ScratchpadState = emptyScratchpad();
-  let rememberedRules: RememberedRulesState = emptyRules();
-  let sandbox: SandboxState = emptySandboxState();
-  /** Cached bwrap-on-PATH check (spawnSync is not free; the binary does not
-   * appear or disappear mid-session). Null = not checked yet. */
-  let bwrapAvailableCache: boolean | null = null;
-  let policy: RestrictedPolicy | null = null;
-  let policyLoadError: string | null = null;
   let lastPayloadMeta: { length: number; hash: string } | null = null;
   let projectRoot: string | null = null;
   let widgetVisible = false;
@@ -580,34 +411,6 @@ export default async function controlPlaneExtension(pi: ExtensionAPI) {
   let lastIncomingCount = 0;
   let lastBaseSystemPrompt: string | null = null;
   let contextOverlay: Overlay | null = null;
-  // Read-before-edit read-set (memory only, never persisted): resolved absolute
-  // paths this session has actually read via the `read` tool, each mapped to the
-  // file's mtimeMs at read time. The stamp is refreshed when this session's own
-  // edit/write completes (see refreshReadCredit), so the model's own edits never
-  // look like external staleness. A restart clears it, so a fresh session must
-  // re-read before it may modify — the safe direction. This set is per
-  // control-plane activation: a separate session (e.g. an isolated delegate)
-  // starts empty and inherits no read credit from any other session.
-  const readSet = new Map<string, number>();
-  // Advisor-consult budget (soft policy, memory-only). A read-only advisor
-  // (harness_delegate kind:"advisor") is a cloud model - each consult costs
-  // quota and latency, and a tool-eager coordinator consults freely during
-  // routine work. This caps consults per session: the first
-  // ADVISOR_CONSULTS_PER_TASK are silent, further consults hit the attended
-  // Yes/No/Always gate. "Always" lifts the cap for the rest of the session. A
-  // restart resets it (the safe direction). It only ever downgrades the
-  // attended per-call path for advisor consults and never loosens a hard
-  // block (phase/restricted/unattended).
-  const ADVISOR_CONSULTS_PER_TASK = 1;
-  let advisorConsultsThisTask = 0;
-  let advisorBudgetTaskKey: string | null = null;
-  let advisorBudgetLifted = false;
-  // Thinking budget (anti-overexpansion; logic in thinking-budget.ts). Session
-  // scoped: /harness-thinking-budget off lasts until restart, which re-enables
-  // it (the safe direction, like the advisor lift).
-  let thinkingBudgetEnabled = true;
-  let thinkingState = initialThinkingState();
-  let pendingThinkingFix: string | null = null;
   // Exact token counting (memory only; raw payloads are never persisted).
   let lastProviderRequest: { payload: unknown; model: string; baseUrl: string } | null = null;
   let lastTokenCount: TokenCountResult | null = null;
@@ -676,10 +479,8 @@ export default async function controlPlaneExtension(pi: ExtensionAPI) {
     }
     if (payload === undefined) {
       try {
-        const system =
-          ctx.getSystemPrompt() + "\n\n" + buildInjectionBlock(state, policy !== null);
         const messages: Array<{ role: string; content: string }> = [
-          { role: "system", content: system },
+          { role: "system", content: ctx.getSystemPrompt() },
         ];
         for (const entry of ctx.sessionManager.getBranch() as unknown as Array<{
           type: string;
@@ -730,195 +531,6 @@ export default async function controlPlaneExtension(pi: ExtensionAPI) {
     }
   };
 
-  const pathOps: PathOps = {
-    realpath: (p) => fs.realpathSync(p),
-    exists: (p) => fs.existsSync(p),
-  };
-
-  /** Canonical path of Pi's agent directory,
-   * which reads freely (Pi reading its own skills/config is not exfil). Computed
-   * from PI_CODING_AGENT_DIR, then PI_HARNESS_HOME, else ~/.pi/agent.
-   * Cached; null only if it cannot be resolved. */
-  let agentDirCache: string | null | undefined;
-  const agentDir = (): string | null => {
-    if (agentDirCache !== undefined) return agentDirCache;
-    const explicit = process.env.PI_CODING_AGENT_DIR?.trim();
-    const configured = explicit
-      ? explicit
-      : path.join(process.env.PI_HARNESS_HOME?.trim() || path.join(os.homedir(), ".pi"), "agent");
-    agentDirCache = canonicalizePath(configured, os.homedir(), pathOps);
-    return agentDirCache;
-  };
-
-  /** Sensitive-read denylist extensions drawn from the Restricted policy's deny
-   * patterns, so the list is configurable via policy/default-policy.json on top
-   * of the built-in defaults. */
-  const sensitiveReadExtra = (): SensitiveReadExtra =>
-    policy === null
-      ? {}
-      : { basenames: policy.denyPathBasenames, pathSubstrings: policy.denyPathSubstrings };
-
-  /** mtimeMs of a file, or null if it cannot be stat'd. */
-  const mtimeOf = (canonical: string): number | null => {
-    try {
-      return fs.statSync(canonical).mtimeMs;
-    } catch {
-      return null;
-    }
-  };
-
-  /**
-   * Record read credit for the `read` tool: an existing file the coordinator
-   * actually read this session, stamped with its current mtime. Only the read
-   * tool grants credit (grep/find/ls enumerate, they do not establish that a
-   * specific file's contents were seen). Called when a read is permitted.
-   */
-  const recordReadCredit = (event: ToolCallEvent, ctx: ExtensionContext): void => {
-    if (event.toolName !== "read") return;
-    const rawPath = (event.input as Record<string, unknown>).path;
-    if (typeof rawPath !== "string" || rawPath.trim().length === 0) return;
-    const canonical = canonicalizePath(rawPath, ctx.cwd, pathOps);
-    if (canonical === null || !fs.existsSync(canonical)) return;
-    const mtime = mtimeOf(canonical);
-    if (mtime !== null) readSet.set(canonical, mtime);
-  };
-
-  /**
-   * Refresh read credit for the `edit`/`write` tools: a successful tool_result
-   * for a MUTATE-class call means this session itself changed the file — the
-   * model authored the change, so the content is still "seen". Restamping the
-   * recorded mtime keeps the NEXT edit of the same file from tripping the
-   * stale branch ("changed on disk since read") when the only change was the
-   * model's own permitted edit. Only files that already carry read credit are
-   * restamped — a completed write grants no new credit. A FAILED edit is not
-   * restamped: it may have half-applied on disk, so a re-read is the safe
-   * direction. True external modifications (anything other than this session's
-   * own tool calls) still change the mtime without a restamp and stay caught.
-   */
-  const refreshReadCredit = (event: ToolResultEvent, ctx: ExtensionContext): void => {
-    if (classifyTool(event.toolName) !== "mutate") return;
-    if (event.isError) return;
-    const rawPath = (event.input as Record<string, unknown>).path;
-    if (typeof rawPath !== "string" || rawPath.trim().length === 0) return;
-    const canonical = canonicalizePath(rawPath, ctx.cwd, pathOps);
-    if (canonical === null || !readSet.has(canonical)) return;
-    const mtime = mtimeOf(canonical);
-    if (mtime !== null) readSet.set(canonical, mtime);
-  };
-
-  // Per-control-plane-activation backup identity: a tag for naming and a
-  // resolved root directory. One (tag, root) pair per activation means a file
-  // edited N times in one session yields ONE backup (the pre-first-edit state),
-  // while the same file edited across two sessions yields two backups (each
-  // session's pre-edit state). Both are memory-only and minted ONCE when this
-  // extension instance is created, so a restart starts fresh and never reuses an
-  // old activation's backups.
-  //
-  // The root is resolved at EXTENSION INIT, not lazily per decision and not at
-  // session_start. This closure is created exactly once per control-plane
-  // activation (one `controlPlaneExtension(pi)` call), so capturing the env here
-  // pins the destination for the whole activation — matching the sessionTag. It
-  // also matches the test fixture, which sets PI_BACKUP_DIR only around boot()
-  // (i.e. around this very init) and restores it before session_start fires; a
-  // decision-time or session_start read would see the env after restore and fall
-  // back to the real ~/.pi/backups (spilling real backups into the user's home).
-  const backupSessionTag = `bk-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-  const backupRoot = defaultBackupRoot();
-
-  /**
-   * Backup-before-edit: snapshot an existing file's pre-mutation bytes to a
-   * durable, reviewable location BEFORE the mutation proceeds. Returns undefined
-   * on success (or when exempt), or { block, reason } on failure — fail-closed,
-   * so a mutation never runs without a recoverable pre-image.
-   *
-   * Only called from handleDecision for mutate-class tools (edit/write) whose
-   * target is an existing file, after read-before-edit has already passed and
-   * the policy decision allows/approves the call, immediately before the sandbox.
-   * The copy is written by THIS process on the host fs (not inside any bwrap
-   * child), so it is unaffected by the read-only scope mount.
-   */
-  const takeBackup = (
-    event: ToolCallEvent,
-    ctx: ExtensionContext,
-  ): { block: true; reason: string } | undefined => {
-    if (classifyTool(event.toolName) !== "mutate") return undefined;
-    const rawPath = (event.input as Record<string, unknown>).path;
-    if (typeof rawPath !== "string" || rawPath.trim().length === 0) return undefined;
-    const canonical = canonicalizePath(rawPath, ctx.cwd, pathOps);
-    if (canonical === null) return undefined; // unresolvable: the normal policy path handles it
-    const plan = planBackup(canonical, backupSessionTag, backupRoot, { exists: (p) => fs.existsSync(p) });
-    if (plan === null) return undefined; // new file: nothing to back up (exempt)
-    try {
-      const targetPath = resolveNonCollidingPath(plan.targetPath, { exists: (p) => fs.existsSync(p) });
-      fs.mkdirSync(path.dirname(targetPath), { recursive: true });
-      fs.copyFileSync(canonical, targetPath);
-      const bytes = fs.statSync(targetPath).size;
-      pi.appendEntry(DIAGNOSTIC_ENTRY_TYPE, {
-        kind: "backup-before-edit",
-        toolName: event.toolName,
-        target: canonical,
-        backupPath: targetPath,
-        sessionTag: backupSessionTag,
-        bytes,
-        at: new Date().toISOString(),
-      });
-      return undefined;
-    } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error);
-      pi.appendEntry(DIAGNOSTIC_ENTRY_TYPE, {
-        kind: "backup-before-edit-failed",
-        toolName: event.toolName,
-        target: canonical,
-        sessionTag: backupSessionTag,
-        error: msg,
-        at: new Date().toISOString(),
-      });
-      // Warn-and-proceed: a failed pre-image snapshot no longer blocks the
-      // edit. In a git repo the working tree already carries the pre-image, so
-      // failing closed here mostly duplicated git while interrupting flow. The
-      // failure is still recorded (diagnostic above) and surfaced to the user;
-      // outside version control the warning is the signal to check the disk.
-      ctx.ui.notify(
-        `[control plane] backup-before-edit could not snapshot "${canonical}" (${msg}); ` +
-          `proceeding without a pre-image. Rely on git/undo, or fix the backup path/disk.`,
-        "warning",
-      );
-      return undefined;
-    }
-  };
-
-  /**
-   * Read-before-edit hard rule: an edit/write-class call targeting an EXISTING
-   * file must have read that exact file this session, and the file must not have
-   * changed on disk since (mtime match) — an external modification requires a
-   * re-read. The session's own successful edit/write refreshes the stamp (see
-   * refreshReadCredit), so only changes made outside this session's tool calls
-   * count as stale. Returns the violation (with the canonical target) or null.
-   *
-   * Scope is exactly read-before-mutate: shell (bash) is not covered (the peer
-   * scoped this to edit/write-class tools; shell mutation is out of scope),
-   * unknown tools are not covered, and creating a NEW file is exempt (there is
-   * nothing to read). Harness-mediated append-only records (audit, proposals)
-   * are written through pi.appendEntry, not the generic write tool, so they
-   * never reach this rule.
-   */
-  const readBeforeEditViolation = (
-    event: ToolCallEvent,
-    ctx: ExtensionContext,
-  ): { canonical: string; stale: boolean } | null => {
-    if (classifyTool(event.toolName) !== "mutate") return null;
-    const rawPath = (event.input as Record<string, unknown>).path;
-    if (typeof rawPath !== "string" || rawPath.trim().length === 0) return null;
-    const canonical = canonicalizePath(rawPath, ctx.cwd, pathOps);
-    if (canonical === null) return null; // unresolvable target: handled by the normal policy path
-    if (!fs.existsSync(canonical)) return null; // creating a new file: nothing to read
-    const recorded = readSet.get(canonical);
-    if (recorded === undefined) return { canonical, stale: false };
-    const current = mtimeOf(canonical);
-    if (current === null || current !== recorded) return { canonical, stale: true };
-    return null;
-  };
-
   // ---- profiles loading (invalid file -> profiles unavailable; safety unaffected) ----
   let profilesConfig: ProfilesConfig | null = null;
   let profilesLoadError: string | null = null;
@@ -930,19 +542,6 @@ export default async function controlPlaneExtension(pi: ExtensionAPI) {
     }
   } catch (error) {
     profilesLoadError = `policy/profiles.json could not be loaded (${String(error)}); /context profile is unavailable.`;
-  }
-
-  // ---- policy loading (fail closed: invalid policy -> null -> Read-only) ----
-  try {
-    const policyPath = fileURLToPath(new URL("../policy/default-policy.json", import.meta.url));
-    const raw = JSON.parse(fs.readFileSync(policyPath, "utf8"));
-    policy = validatePolicy(raw);
-    if (policy === null) {
-      policyLoadError = "policy/default-policy.json failed validation; Restricted mode will fall back to Read-only.";
-    }
-  } catch (error) {
-    policy = null;
-    policyLoadError = `policy/default-policy.json could not be loaded (${String(error)}); Restricted mode will fall back to Read-only.`;
   }
 
   // ---- helpers ----
@@ -968,11 +567,6 @@ export default async function controlPlaneExtension(pi: ExtensionAPI) {
     pi.appendEntry(SCRATCHPAD_ENTRY_TYPE, scratchpad);
   };
 
-  const persistRules = () => {
-    rememberedRules.updatedAt = new Date().toISOString();
-    pi.appendEntry(RULES_ENTRY_TYPE, rememberedRules);
-  };
-
   const persistTiming = () => {
     timing.updatedAt = new Date().toISOString();
     pi.appendEntry(TIMING_ENTRY_TYPE, timing);
@@ -990,18 +584,13 @@ export default async function controlPlaneExtension(pi: ExtensionAPI) {
     }
   };
 
-  const persistSandbox = () => {
-    sandbox.updatedAt = new Date().toISOString();
-    pi.appendEntry(SANDBOX_ENTRY_TYPE, sandbox);
-  };
-
   // ---- temporary model swap (/swap) ----
   // The session switches to another model now and reverts when a condition is
   // met. Deterministic conditions (prompts, minutes) are checked locally;
   // free-text conditions are judged by the trusted evaluator model (the saved
   // global default) fed ground-truth facts measured here — never by the
   // swapped-to model or anything the working model claims. State follows the
-  // sandbox.ts persistence pattern (appendEntry + strict validation).
+  // session-entry persistence pattern (appendEntry + strict validation).
   let swap: SwapState | null = null;
   let applyingSwap = false; // guards model_select from self-inflicted cancels
   let swapEvalInFlight = false;
@@ -1220,66 +809,10 @@ export default async function controlPlaneExtension(pi: ExtensionAPI) {
 
   const updateStatus = (ctx: ExtensionContext) => {
     const percent = ctx.getContextUsage()?.percent ?? null;
-    const base = formatStatus(state, percent, policy !== null, describeSandbox(sandbox));
+    const base = formatStatus(percent);
     const swapSegment = swapStatusSegment(swap, Date.now());
     const line = swapSegment !== null ? `${base} · ${swapSegment}` : base;
     ctx.ui.setStatus(STATUS_KEY, contextOverlay !== null ? `${line} | Context edited` : line);
-  };
-
-  const isBwrapAvailable = (): boolean => {
-    if (bwrapAvailableCache !== null) return bwrapAvailableCache;
-    try {
-      const result = spawnSync("bwrap", ["--version"], { stdio: "ignore" });
-      bwrapAvailableCache = result.error === undefined && result.status === 0;
-    } catch {
-      bwrapAvailableCache = false;
-    }
-    return bwrapAvailableCache;
-  };
-
-  /**
-   * Resolve the bwrap invocation's path lists fresh on every call - same
-   * "no caching, this module already does per-call fs work" posture as
-   * tool-policy.ts's resolveAllowPrefixes, and for the same reason: the
-   * project root, cwd, and $HOME's contents can all change between calls.
-   *
-   * roBindPaths: system toolchain directories plus $HOME, read-only, so
-   * interpreters/package managers resolve inside the sandbox.
-   * shadowDirs/shadowFiles: credential paths reused directly from
-   * policy/default-policy.json (denyPathSubstrings, denyPathBasenames) so
-   * this list never drifts from the one the read/edit/write tools already
-   * enforce - see docs/SECURITY.md for what this does and does not cover
-   * (basename patterns are only shadowed at $HOME's top level, not
-   * everywhere on disk; the project root is bound read-write regardless,
-   * same as bash's existing unsandboxed access to it today).
-   */
-  const sandboxOptionsFor = (ctx: ExtensionContext) => {
-    const home = os.homedir();
-    const systemDirs = ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt"];
-    const roBindPaths = [...systemDirs.filter((p) => fs.existsSync(p)), ...(fs.existsSync(home) ? [home] : [])];
-    const shadowDirs: string[] = [];
-    const shadowFiles: string[] = [];
-    if (policy !== null) {
-      const candidates = new Set<string>();
-      for (const sub of policy.denyPathSubstrings) {
-        const trimmed = sub.replace(/^\/+/, "").replace(/\/+$/, "");
-        if (trimmed.length > 0) candidates.add(path.join(home, trimmed));
-      }
-      for (const base of policy.denyPathBasenames) {
-        candidates.add(path.join(home, base));
-      }
-      for (const candidate of candidates) {
-        try {
-          const st = fs.statSync(candidate);
-          if (st.isDirectory()) shadowDirs.push(candidate);
-          else shadowFiles.push(candidate);
-        } catch {
-          // Does not exist: nothing to shadow, same fail-closed-skip posture
-          // as resolveAllowPrefixes.
-        }
-      }
-    }
-    return { projectRoot: rootOf(ctx), cwd: ctx.cwd, network: sandbox.network, roBindPaths, shadowDirs, shadowFiles };
   };
 
   // ---- readable footer ----
@@ -1367,58 +900,42 @@ export default async function controlPlaneExtension(pi: ExtensionAPI) {
     refreshCredits("live", ctx);
   });
 
-  // Thinking budget (hard rule, anti-overexpansion). A runaway thought has no
-  // tool call yet, so the tool_call gate never sees it: enforce mid-stream.
-  // Over budget -> audit, abort, and queue a short fix message; the fix is
-  // delivered on agent_end once the aborted run is idle (sending from inside
-  // the stream would race the abort). Cooldown in thinking-budget.ts stops an
-  // abort -> rethink -> abort loop.
-  pi.on("message_start", (event) => {
-    if ((event.message as { role?: string }).role === "assistant") {
-      thinkingState = onAssistantMessageStart(thinkingState);
-    }
-  });
-  pi.on("message_update", (event, ctx) => {
-    const update = event.assistantMessageEvent;
-    if (!thinkingBudgetEnabled || update?.type !== "thinking_delta") return;
-    const level = ctx.thinkingLevel ?? "off";
-    const budget = thinkingBudgetFor(level);
-    const verdict = recordThinking(thinkingState, update.delta.length, budget);
-    thinkingState = verdict.state;
-    if (!verdict.exceeded || verdict.limit === null) return;
-    pi.appendEntry(DIAGNOSTIC_ENTRY_TYPE, {
-      kind: "blocked-thinking-overexpansion",
-      level,
-      chars: thinkingState.chars,
-      budget: verdict.limit,
-      at: new Date().toISOString(),
-    });
-    pendingThinkingFix = overexpansionFix(thinkingState.chars, verdict.limit, level);
-    ctx.abort();
-  });
-  pi.on("agent_end", (_event, ctx) => {
-    if (pendingThinkingFix === null) return;
-    const fix = pendingThinkingFix;
-    pendingThinkingFix = null;
-    // agent_end fires before the run is idle (idle = after its listeners
-    // settle), so step out of the listener and wait; give up waiting after
-    // ~2s and queue as a follow-up instead.
-    const deliver = (tries: number) => {
-      if (ctx.isIdle()) return pi.sendUserMessage(fix);
-      if (tries >= 20) return pi.sendUserMessage(fix, { deliverAs: "followUp" });
-      setTimeout(() => deliver(tries + 1), 100).unref();
-    };
-    setTimeout(() => deliver(0), 0).unref();
-  });
-
-  /** Cyberpunk footer accents ("footerYellow"/"footerPurple") are optional
-   * custom theme tokens; themes without them (dark, light) fall back to
-   * "muted" so the footer stays readable on stock themes. */
-  const footerPaint = (theme: { fg(color: string, text: string): string }, token: string, text: string): string => {
+  /**
+   * Footer accents. "footerYellow"/"footerPurple" are optional custom theme
+   * tokens; Pi THROWS on an unknown token name, and no shipped theme defines
+   * them, so the fallback is the normal path — it must be a bright stock role,
+   * never "muted". Falling back to muted greyed the model name and the balance
+   * delta out of the status row entirely whenever the tokens were absent,
+   * leaving a colourless footer.
+   */
+  const footerPaint = (
+    theme: { fg(color: string, text: string): string },
+    token: "footerYellow" | "footerPurple",
+    text: string,
+  ): string => {
     try {
       return theme.fg(token, text);
     } catch {
-      return theme.fg("muted", text);
+      return theme.fg(token === "footerYellow" ? "warning" : "accent", text);
+    }
+  };
+
+  /**
+   * Heat ramp for the thinking level. Uses Pi's own thinking* tokens, so the
+   * footer level reads on the same scale as thinking borders: cold ash at
+   * "off", through ember and orange, to white-hot at "max". Every level has a
+   * value on stock themes too (Pi backfills them), so this cannot throw for a
+   * known level; an unknown level degrades to muted instead of vanishing.
+   */
+  const thinkingPaint = (
+    theme: { fg(color: string, text: string): string },
+    level: string,
+  ): string => {
+    const token = `thinking${level.charAt(0).toUpperCase()}${level.slice(1)}`;
+    try {
+      return theme.fg(token, level);
+    } catch {
+      return theme.fg("muted", level);
     }
   };
 
@@ -1487,7 +1004,7 @@ export default async function controlPlaneExtension(pi: ExtensionAPI) {
           const window = usage?.contextWindow ?? ctx.model?.contextWindow ?? 0;
           const percent = exact && window > 0
             ? (lastTokenCount!.tokens / window) * 100 : usage?.percent ?? null;
-          const view = compactFooterState(state, policy !== null, percent, exact && window > 0);
+          const view = compactFooterState(percent, exact && window > 0);
           const lines: string[] = [];
           // Attention rows sit on the shared left grid (1-space pad) when room allows.
           const pad = cols >= 2 ? PAD : "";
@@ -1509,7 +1026,9 @@ export default async function controlPlaneExtension(pi: ExtensionAPI) {
           for (const message of view.attention) {
             lines.push(...wrap(message.text).map((line) => pad + theme.fg(message.color, line)));
           }
-          const model = ctx.model?.id ?? "No model";
+          // provider/model, so the footer says which endpoint serves the model
+          // (the same id can exist under several providers).
+          const model = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "No model";
           const statusWidth = cols;
           // Absolute usage against the loaded model's window ("ctx ~42k/1.0M")
           // rather than a bare percent, so the window size is always visible.
@@ -1528,9 +1047,10 @@ export default async function controlPlaneExtension(pi: ExtensionAPI) {
                 : theme.fg("muted", `ctx ${contextValue}`);
           // Natural-width status line. Preserve cwd and model whenever the terminal has room.
           // Anchor-accent palette: a quiet muted/dim baseline carrying exactly
-          // one bright accent per element — cyan mode, neon-yellow model +
-          // thinking level, purple balance + Δ. ctx keeps its semantic
-          // warn/error colours under pressure.
+          // one bright accent per element — yellow model + thinking level,
+          // accent-coloured balance + Δ (stock roles when the custom footer
+          // tokens are absent, which is the normal case). ctx keeps its
+          // semantic warn/error colours under pressure.
           const separator = theme.fg("dim", "  ·  ");
           const creditsText = credits?.compact() ?? "OpenRouter loading";
           const creditsGap = creditsText.indexOf(" ");
@@ -1538,7 +1058,7 @@ export default async function controlPlaneExtension(pi: ExtensionAPI) {
             ? theme.fg("muted", creditsText)
             : theme.fg("muted", creditsText.slice(0, creditsGap)) +
               footerPaint(theme, "footerPurple", creditsText.slice(creditsGap));
-          let modelPainted = footerPaint(theme, "footerYellow", model);
+          let thinkingSuffix = "";
           if ((ctx.model as { reasoning?: boolean } | undefined)?.reasoning === true) {
             let thinking = "off";
             try {
@@ -1546,25 +1066,30 @@ export default async function controlPlaneExtension(pi: ExtensionAPI) {
             } catch {
               thinking = "off";
             }
-            modelPainted += theme.fg("dim", " · ") +
-              theme.fg("muted", "thinking ") + footerPaint(theme, "footerYellow", thinking);
+            thinkingSuffix = theme.fg("dim", " · ") +
+              theme.fg("muted", "thinking ") + thinkingPaint(theme, thinking);
           }
+          const modelPainted = footerPaint(theme, "footerYellow", model) + thinkingSuffix;
+          // Bare model id: the last resort when provider/model cannot fit, so
+          // the model name itself is never the part that clips away.
+          const modelShortPainted = ctx.model
+            ? footerPaint(theme, "footerYellow", ctx.model.id) + thinkingSuffix : modelPainted;
           const cacheRates = formatCacheRates(collectSessionUsage(ctx).cacheHitPercent);
           const cachePainted = cacheRates === null ? null : theme.fg("muted", cacheRates);
           const composeStatus = (sections: (string | null)[]): string =>
             PAD + sections.filter((section): section is string => section !== null).join(separator);
-          // Narrow terminals: shed low-value segments before clipping. A plain
-          // clip removes the tail of the line, which is exactly where the model
-          // sits, so a small window hid the loaded model entirely. Keep the
-          // model longest, then mode and ctx. The directory lives above the
-          // editor (installCwdWidget) so it never competes for this row.
-          const modePainted = theme.fg("accent", view.mode);
+          // Narrow terminals: shed low-value segments before clipping. The
+          // model leads the row (it is what the user reads first), so shedding
+          // drops from the tail and the model never clips away. A plain clip
+          // would cut the tail of the line, which is exactly where credits and
+          // help sit. The directory lives above the editor (installCwdWidget)
+          // so it never competes for this row.
           const tiers: (string | null)[][] = [
-            [modePainted, contextPainted, cachePainted, creditsPainted, modelPainted, theme.fg("dim", "alt+h help")],
-            [modePainted, contextPainted, creditsPainted, modelPainted],
-            [modePainted, contextPainted, modelPainted],
-            [modePainted, modelPainted],
+            [modelPainted, contextPainted, cachePainted, creditsPainted, theme.fg("dim", "alt+h help")],
+            [modelPainted, contextPainted, creditsPainted],
+            [modelPainted, contextPainted],
             [modelPainted],
+            [modelShortPainted],
           ];
           let status = composeStatus(tiers[tiers.length - 1]!);
           for (const tier of tiers) {
@@ -1575,7 +1100,7 @@ export default async function controlPlaneExtension(pi: ExtensionAPI) {
             }
           }
           lines.push(clip(status, statusWidth, "…"));
-          const contextual = [describeSandbox(sandbox), contextOverlay !== null ? "Context edited" : ""];
+          const contextual = [contextOverlay !== null ? "Context edited" : ""];
           for (const [key, text] of footerData.getExtensionStatuses()) {
             // Known idle status adds no action; detailed view retains it verbatim.
             const plain = text.replace(/\x1b\[[0-9;:]*m/g, "").trim();
@@ -1627,7 +1152,7 @@ export default async function controlPlaneExtension(pi: ExtensionAPI) {
         );
 
         // Line 2: stats left, model right — same anchor-accent palette as the
-        // compact footer: muted/dim baseline, neon-yellow model + thinking
+        // compact footer: muted/dim baseline, yellow model + thinking
         // level, purple balance, semantic warn/error on ctx under pressure.
         // The workload timer segment ("time 4m 12s · 9 turns") joins the
         // cumulative token stats once any turn has completed.
@@ -1651,7 +1176,7 @@ export default async function controlPlaneExtension(pi: ExtensionAPI) {
           left = clip(left, lineWidth, theme.fg("muted", "..."));
           leftWidth = lineWidth;
         }
-        let right = footerPaint(theme, "footerYellow", model?.id ?? "no-model");
+        let thinkingSuffix = "";
         if (model?.reasoning === true) {
           let level = "off";
           try {
@@ -1659,12 +1184,16 @@ export default async function controlPlaneExtension(pi: ExtensionAPI) {
           } catch {
             level = "off";
           }
-          right += theme.fg("dim", " · ") +
+          thinkingSuffix = theme.fg("dim", " · ") +
             theme.fg("muted", "thinking ") + footerPaint(theme, "footerYellow", level);
         }
-        if (footerData.getAvailableProviderCount() > 1 && model?.provider !== undefined) {
-          const withProvider = theme.fg("muted", `(${model.provider}) `) + right;
-          if (leftWidth + 2 + width(withProvider) <= lineWidth) right = withProvider;
+        let right = footerPaint(theme, "footerYellow", model?.id ?? "no-model") + thinkingSuffix;
+        // provider/model whenever it fits on the line (the stats shrink first,
+        // below), matching the compact footer; the bare id otherwise, so the
+        // model name is never what clips away.
+        if (model?.provider !== undefined && model.id !== undefined) {
+          const withProvider = footerPaint(theme, "footerYellow", `${model.provider}/${model.id}`) + thinkingSuffix;
+          if (width(withProvider) + 2 < lineWidth) right = withProvider;
         }
         let statsLine: string;
         // The model is right-aligned, so a plain "stats win" fallback dropped
@@ -2081,8 +1610,6 @@ export default async function controlPlaneExtension(pi: ExtensionAPI) {
       tools: activeTools,
       redactedSystemPrompt: redactedPrompt,
       providerPayload: lastPayloadMeta,
-      phase: state.phase,
-      autonomy: state.autonomy,
     });
   };
 
@@ -2094,27 +1621,6 @@ export default async function controlPlaneExtension(pi: ExtensionAPI) {
     if (disabled.length === 0) return;
     const active = pi.getActiveTools().filter((t) => !disabled.includes(t));
     pi.setActiveTools(active);
-  };
-
-  const setMode = (ctx: ExtensionContext, mode: Mode, sandboxAlias: boolean) => {
-    const { phase, autonomy } = stateForMode(mode);
-    state.phase = phase;
-    state.autonomy = autonomy;
-    persist();
-    updateStatus(ctx);
-    if (sandboxAlias) {
-      ctx.ui.notify(SANDBOX_ALIAS_WARNING, "warning");
-    }
-    if (mode === "auto" && policy === null) {
-      ctx.ui.notify(
-        "Auto selected but the policy failed to load/validate — enforcement falls back to read-only.",
-        "warning",
-      );
-      return;
-    }
-    const note =
-      phase === "execute" ? "" : " (mutating tools are blocked in this mode)";
-    ctx.ui.notify(`Mode: ${displayMode(phase, autonomy, policy !== null)}${note}`, "info");
   };
 
   const knownToggleTargets = (ctx: ExtensionCommandContext): SnapshotItem[] =>
@@ -2300,28 +1806,6 @@ export default async function controlPlaneExtension(pi: ExtensionAPI) {
         "warning",
       );
     }
-    const rulesResult = restoreRulesFromEntries(entries, RULES_ENTRY_TYPE);
-    rememberedRules = rulesResult.rules;
-    if (rulesResult.ignoredMalformed > 0) {
-      ctx.ui.notify(
-        `Control plane: ignored ${rulesResult.ignoredMalformed} malformed remembered-rule entr${rulesResult.ignoredMalformed === 1 ? "y" : "ies"}; ${rulesResult.restored ? "restored the latest valid rule set" : "starting with no remembered rules"}.`,
-        "warning",
-      );
-    }
-    const sandboxResult = restoreSandboxFromEntries(entries, SANDBOX_ENTRY_TYPE);
-    sandbox = sandboxResult.sandbox;
-    if (sandboxResult.ignoredMalformed > 0) {
-      ctx.ui.notify(
-        `Control plane: ignored ${sandboxResult.ignoredMalformed} malformed sandbox entr${sandboxResult.ignoredMalformed === 1 ? "y" : "ies"}; ${sandboxResult.restored ? "restored the latest valid sandbox setting" : "starting with the sandbox off"}.`,
-        "warning",
-      );
-    }
-    if (sandbox.enabled && !isBwrapAvailable()) {
-      ctx.ui.notify(
-        "Control plane: bwrap sandbox was enabled in this session but the `bwrap` binary is no longer on PATH. Bash calls will fail until it is reinstalled or /bwrap off is run.",
-        "warning",
-      );
-    }
     const timingResult = restoreTimingFromEntries(entries, TIMING_ENTRY_TYPE);
     timing = timingResult.timing;
     if (timingResult.ignoredMalformed > 0) {
@@ -2348,9 +1832,6 @@ export default async function controlPlaneExtension(pi: ExtensionAPI) {
     }
     if (todoResult.restored && todo === todoResult.todo && workspaceTodo.todo !== todo) {
       writeWorkspaceTodo(todoWorkspace, todo);
-    }
-    if (policyLoadError !== null) {
-      ctx.ui.notify(`Control plane: ${policyLoadError}`, "warning");
     }
     reapplyToolToggles();
     // Fresh sessions (no saved control-plane state) start on the default
@@ -2417,10 +1898,6 @@ export default async function controlPlaneExtension(pi: ExtensionAPI) {
     contextWarnedLevel = null;
     void refreshProspectiveCount(ctx);
     updateStatus(ctx);
-    // Fire-and-forget: the consent dialog / drift check must not delay or
-    // reorder session startup (restores, footer, credits). It resolves on its
-    // own microtasks; nothing else depends on its completion.
-    void offerKeybindSetup(ctx);
   });
 
   pi.on("agent_settled", (_event, ctx) => {
@@ -2573,7 +2050,6 @@ export default async function controlPlaneExtension(pi: ExtensionAPI) {
       );
     }
 
-    prompt += "\n\n" + buildInjectionBlock(state, policy !== null);
     const scratchpadBlock = renderScratchpadBlock(scratchpad, LIMITS.injectionTotal);
     if (scratchpadBlock !== null) prompt += "\n\n" + scratchpadBlock;
     const todoBlock = renderTodoBlock(todo, LIMITS.injectionTotal);
@@ -2636,997 +2112,6 @@ export default async function controlPlaneExtension(pi: ExtensionAPI) {
     updateStatus(ctx);
   });
 
-  // ---- tool authorization ----
-
-  /**
-   * Applied only once a call has already been allowed (by policy, or by
-   * user confirmation) - sandboxing is orthogonal to authorization, not a
-   * replacement for it. `event.input` mutation here relies on the documented
-   * Pi extension contract ("event.input is mutable. Mutate it in place to
-   * patch tool arguments before execution.", types.d.ts on ToolCallEvent).
-   * Fails closed: if bwrap is missing, the call is blocked rather than
-   * silently running unsandboxed, since the user explicitly turned this on.
-   */
-  const applySandboxIfEnabled = (
-    event: ToolCallEvent,
-    ctx: ExtensionContext,
-  ): { ok: true } | { ok: false; reason: string } => {
-    if (!sandbox.enabled) return { ok: true };
-    if (event.toolName !== "bash") return { ok: true };
-    if (!isBwrapAvailable()) {
-      return {
-        ok: false,
-        reason:
-          "[control plane] Bwrap sandbox is on (/bwrap on) but the `bwrap` binary is not on PATH. " +
-          "Failing closed rather than running this command unsandboxed - install bubblewrap, or run /bwrap off.",
-      };
-    }
-    const bashEvent = event as BashToolCallEvent;
-    bashEvent.input.command = buildSandboxedCommand(bashEvent.input.command, sandboxOptionsFor(ctx));
-    return { ok: true };
-  };
-
-  /**
-   * The attended per-call gate for a rememberable confirm: a three-option
-   * dialog (Yes once / No / Always) rendered with pi-tui's SelectList via
-   * ctx.ui.custom. It is a SINGLE prompt — the same one shown today — with a
-   * third choice; "Always" is handled by the caller (it saves exactly the rule
-   * /harness-rules allow would, then allows). Escape / cancel = No. Falls back
-   * to a trivial No if SelectList is unavailable at runtime (should not happen
-   * in an interactive session; the caller only reaches here when ctx.ui.custom
-   * exists). The unit-test harness supplies its own ctx.ui.custom that resolves
-   * a scripted choice without invoking this factory.
-   */
-  const promptAttendedChoice = async (
-    ctx: ExtensionContext,
-    toolName: string,
-    ruleLabel: string,
-    detail: string,
-  ): Promise<"once" | "always" | "no"> => {
-    const header = [...detail.split("\n"), "", "↑↓ choose · enter select · esc = No"];
-    const items: SelectListItem[] = [
-      { value: "once", label: `Yes — allow ${toolName} once` },
-      { value: "no", label: "No — deny this call" },
-      {
-        value: "always",
-        label: `Always — allow ${ruleLabel}`,
-        description: "saves a scope-bound rule; manage with /harness-rules",
-      },
-    ];
-    const ui = ctx.ui as unknown as {
-      custom: <T>(factory: (tui: unknown, theme: unknown, kb: unknown, done: (v: T) => void) => SelectListLike) => Promise<T>;
-    };
-    const choice = await ui.custom<string | null>((_tui, _theme, _kb, done) => {
-      if (SelectListCtor === null) {
-        done("no");
-        return { render: (width: number) => clipLines(header, width), handleInput: () => {}, invalidate: () => {} };
-      }
-      const list = new SelectListCtor(items, items.length, getSelectListThemeFn ? getSelectListThemeFn() : undefined);
-      list.onSelect = (item) => done(item.value);
-      list.onCancel = () => done("no"); // Escape / ctrl+c = No
-      return {
-        render: (width: number) => [...clipLines(header, width), ...list.render(width)],
-        handleInput: (data: string) => list.handleInput(data),
-        invalidate: () => list.invalidate(),
-      };
-    });
-    return choice === "once" || choice === "always" ? choice : "no"; // null/escape/unknown -> No
-  };
-
-  /**
-   * For an attended confirm, the target a remembered rule (and the three-option
-   * dialog's "Always") would key on, so EVERY confirm path is rememberable and
-   * shows the rule - not just resolvable-path ones:
-   *   - a resolvable path (edit/write/outside-root read) -> the canonical path;
-   *   - a shell command (bare `bash` or the harness shell) -> the exact command
-   *     string (conservative: only the identical command is later suppressed);
-   *   - a harness meta-tool or a genuinely foreign tool -> "*" (a tool-level
-   *     rule: "always allow this tool" in this scope; "*" is a non-empty
-   *     sentinel so validateRule accepts it and it never collides with a
-   *     canonical path, which is always absolute).
-   * Returns null when the confirm must NOT be rememberable - a sensitive read,
-   * the one documented hard exception (remembering an exfil path is forbidden),
-   * which therefore keeps a plain yes/no.
-   */
-  const rememberTargetFor = (
-    event: ToolCallEvent,
-    decision: ToolDecision,
-    ctx: ExtensionContext,
-  ): { target: string; label: string } | null => {
-    const input = event.input as Record<string, unknown>;
-    const rawPath = typeof input.path === "string" ? input.path : null;
-    const command = typeof input.command === "string" ? input.command : null;
-    const canonical = rawPath !== null ? canonicalizePath(rawPath, ctx.cwd, pathOps) : null;
-    if (
-      decision.rule === "attended:read-outside-root" &&
-      canonical !== null &&
-      isSensitiveReadTarget(canonical, agentDir(), sensitiveReadExtra())
-    ) {
-      return null; // sensitive read: hard boundary, never rememberable
-    }
-    if (canonical !== null) {
-      return { target: canonical, label: `${event.toolName} on ${canonical}` };
-    }
-    if (decision.riskCategory === "shell" && command !== null) {
-      const shown = command.length > 60 ? command.slice(0, 60) + "…" : command;
-      return { target: command, label: `${event.toolName}: ${shown}` };
-    }
-    if (decision.riskCategory === "harness-tool" || decision.riskCategory === "unknown-tool") {
-      return { target: "*", label: `${event.toolName} (any call in this scope)` };
-    }
-    return null;
-  };
-
-  /**
-   * P2, control-plane side: stamp a human approval onto the tool-call event so
-   * the harness's own authorization seam can consume it instead of asking the
-   * same question a second time (GATE-FATIGUE-REDESIGN.md P2).
-   *
-   * Deliberately passed ON THE EVENT rather than through shared state: the two
-   * extensions share no state by design (docs/ARCHITECTURE.md), and each must
-   * keep working when the other is not installed. The harness reads the field
-   * if present and ignores it otherwise.
-   *
-   * The stamp carries the tool-call id so it authorizes exactly one call, and
-   * only an APPROVAL is ever stamped — a decline blocks here and never reaches
-   * the harness.
-   */
-  const markConfirmedForHarness = (event: ToolCallEvent): void => {
-    const callId = (event as { toolCallId?: string }).toolCallId;
-    (event as { __cpUserApproved?: { callId: string | null; at: string } }).__cpUserApproved = {
-      callId: typeof callId === "string" ? callId : null,
-      at: new Date().toISOString(),
-    };
-  };
-
-  /**
-   * Harness tools whose EFFECT is read-only: they answer a question and change
-   * nothing, so the attended layer lets them through silently (P1). The harness
-   * already treats these as reads at its own seam, so gating them here was the
-   * only thing standing between the coordinator and a free lookup — it cost a
-   * real prompt in the observed trace.
-   *
-   * Deliberately excluded and still gated: harness_note and
-   * harness_set_posture (they write) and harness_delegate (it spawns an actor).
-   */
-  const READ_EFFECT_HARNESS_TOOLS: ReadonlySet<string> = new Set([
-    "harness_find_capability",
-    "harness_memory_search",
-    // harness_request_scope is deliberately NOT here. The design note claimed it
-    // only RECORDS a request and that Core decides separately - that is wrong.
-    // Its auto-granted path widens the scope itself (src/harness/scope.ts:270
-    // returns a new root; extensions/pi-harness.ts then assigns session.scope and
-    // persists it), bounded only by a one-expansion-per-scope budget, with no
-    // human in the loop. A tool that can widen authority must not be downgraded
-    // to a silent allow - same anomaly class as harness_note.
-  ]);
-
-  /**
-   * The over-budget advisor-consult gate: Yes (this once) / No / Always (lift
-   * the cap for the session). Same three-option ctx.ui.custom dialog as the
-   * attended per-call gate, but "Always" lifts a session budget rather than
-   * saving a path rule, so it is a distinct helper. Falls back to a plain
-   * yes/no confirm when ctx.ui.custom is unavailable (no "Always" then).
-   */
-  const promptAdvisorBudget = async (
-    ctx: ExtensionContext,
-    detail: string,
-  ): Promise<"once" | "always" | "no"> => {
-    // Same RPC guard as the attended per-call gate: custom() exists as a
-    // function in RPC mode but returns undefined without prompting, which
-    // would auto-deny without ever asking. Plain yes/no outside the TUI.
-    const hasCustom =
-      ctx.mode === "tui" && typeof (ctx.ui as { custom?: unknown }).custom === "function";
-    if (!hasCustom) {
-      const ok = await ctx.ui.confirm("Consult the advisor again?", detail);
-      return ok ? "once" : "no";
-    }
-    const header = [...detail.split("\n"), "", "↑↓ choose · enter select · esc = No"];
-    const items: SelectListItem[] = [
-      { value: "once", label: "Yes — consult the advisor this once" },
-      { value: "no", label: "No — skip this consult" },
-      {
-        value: "always",
-        label: "Always — stop asking for advisor consults this session",
-        description: "lifts the per-task advisor budget until the session ends",
-      },
-    ];
-    const ui = ctx.ui as unknown as {
-      custom: <T>(factory: (tui: unknown, theme: unknown, kb: unknown, done: (v: T) => void) => SelectListLike) => Promise<T>;
-    };
-    const choice = await ui.custom<string | null>((_tui, _theme, _kb, done) => {
-      if (SelectListCtor === null) {
-        done("no");
-        return { render: (width: number) => clipLines(header, width), handleInput: () => {}, invalidate: () => {} };
-      }
-      const list = new SelectListCtor(items, items.length, getSelectListThemeFn ? getSelectListThemeFn() : undefined);
-      list.onSelect = (item) => done(item.value);
-      list.onCancel = () => done("no"); // Escape / ctrl+c = No
-      return {
-        render: (width: number) => [...clipLines(header, width), ...list.render(width)],
-        handleInput: (data: string) => list.handleInput(data),
-        invalidate: () => list.invalidate(),
-      };
-    });
-    return choice === "once" || choice === "always" ? choice : "no"; // null/escape/unknown -> No
-  };
-
-  /**
-   * Enact a policy decision: allow (with sandbox), confirm (attended per-call
-   * dialog), or block. Factored out so the phase-switch dialog below can
-   * re-dispatch a call through the SAME path after an attended phase change,
-   * rather than duplicating the logic.
-   */
-  const handleDecision = async (
-    event: ToolCallEvent,
-    ctx: ExtensionContext,
-    decision: ToolDecision,
-  ): Promise<{ block: true; reason: string } | undefined> => {
-    if (decision.action === "allow") {
-      // A permitted read establishes read-before-edit credit for that file.
-      recordReadCredit(event, ctx);
-      const input = event.input as Record<string, unknown>;
-      const targetPath = typeof input.path === "string" ? input.path : null;
-      const command = typeof input.command === "string" ? input.command : null;
-      // Unattended mode has nobody watching in real time; every allowed call
-      // (not just blocked ones) is logged so there is something to review
-      // afterward. Read tools are excluded - the volume would drown out the
-      // signal, and reads are not the risk this level gates.
-      if (state.autonomy === "unattended" && decision.riskCategory !== "read") {
-        pi.appendEntry(DIAGNOSTIC_ENTRY_TYPE, {
-          kind: "unattended-call-allowed",
-          toolName: event.toolName,
-          ...(targetPath !== null ? { targetPath } : {}),
-          ...(command !== null ? { command } : {}),
-          at: new Date().toISOString(),
-        });
-      }
-      // Auto mode, P2 extension: an allow under the auto:in-root-edit rule
-      // rests on the same human decision a dialog would have collected — the
-      // user chose /mode accept, a standing "yes" for exactly this class of call
-      // (in-root, non-protected file writes/edits; nothing else earns the
-      // rule). Stamp it so the harness layer consumes that answer instead of
-      // asking its own section-21 question, in the TUI and headless alike.
-      // Same per-callId, single-use stamp as a dialog approval; the harness
-      // still evaluates and still enforces its scope and hard rules.
-      if (decision.rule === "auto:in-root-edit") {
-        markConfirmedForHarness(event);
-      }
-      // Backup-before-edit (hard rule): snapshot the pre-mutation state of an
-      // existing file before it changes. Runs on the allow path (attended or
-      // unattended) and fails closed — a mutation never proceeds without a
-      // recoverable pre-image. Exempt for new files and non-mutate tools.
-      const backupResult = takeBackup(event, ctx);
-      if (backupResult !== undefined) return backupResult;
-      const sandboxResult = applySandboxIfEnabled(event, ctx);
-      if (!sandboxResult.ok) return { block: true, reason: sandboxResult.reason };
-      return;
-    }
-
-    if (decision.action === "confirm") {
-      if (!ctx.hasUI) {
-        return {
-          block: true,
-          // Actionable, because a refusal that only says "failing closed" leaves
-          // a non-interactive session with no move at all: name both ways the
-          // user can pre-authorize this without a dialog.
-          reason:
-            formatDenial(decision, event.toolName) +
-            " No confirmation UI is available in this mode; failing closed." +
-            " To pre-authorize without a dialog: /mode accept (applies in-root file edits without asking)," +
-            " or /harness-rules allow <tool> <path> plus /harness-rules headless on, which applies" +
-            " the rules you saved in sessions with no UI.",
-        };
-      }
-      const input = event.input as Record<string, unknown>;
-      const command = typeof input.command === "string" ? input.command : null;
-      const target = typeof input.path === "string" ? input.path : null;
-      const detail = formatConfirmDetail({
-        toolName: event.toolName,
-        riskCategory: decision.riskCategory,
-        path: target,
-        command,
-        insideRoot: decision.insideRoot,
-        reason: decision.reason,
-      });
-      // EVERY confirm routes through the three-option dialog (Yes/No/Always) so
-      // no confirm is a bare, un-rememberable yes/no: a resolvable path keys the
-      // rule on the path, a shell command on the exact command, a harness/foreign
-      // tool at tool level. "Always" saves that rule and suppresses the prompt
-      // next time. The one exception is a sensitive read (rememberTargetFor ->
-      // null), the documented hard boundary, which keeps a plain yes/no.
-      // Without a real custom-dialog surface, plain yes/no: in RPC mode
-      // custom() is a function that returns undefined without prompting, so a
-      // typeof-only check silently auto-denies every attended confirm there.
-      const remember = rememberTargetFor(event, decision, ctx);
-      const hasCustom =
-        ctx.mode === "tui" && typeof (ctx.ui as { custom?: unknown }).custom === "function";
-      let approved: boolean;
-      if (hasCustom && remember !== null) {
-        const choice = await promptAttendedChoice(ctx, event.toolName, remember.label, detail);
-        if (choice === "always") {
-          const scopeRoot = rootOf(ctx);
-          const result = addRule(
-            rememberedRules,
-            { tool: event.toolName, target: remember.target, scopeRoot },
-            new Date().toISOString(),
-          );
-          if (result.rule !== null && !result.duplicate) {
-            rememberedRules = result.state;
-            persistRules();
-            pi.appendEntry(DIAGNOSTIC_ENTRY_TYPE, {
-              kind: "remembered-rule-added",
-              actor: "user",
-              provenance: "attended-dialog",
-              ruleId: result.rule.id,
-              toolName: event.toolName,
-              target: remember.target,
-              scopeRoot,
-              at: new Date().toISOString(),
-            });
-          }
-        }
-        approved = choice === "once" || choice === "always";
-      } else {
-        approved = await ctx.ui.confirm(`Allow ${event.toolName}?`, detail);
-      }
-      if (approved) {
-        // P2 "one door per decision" (GATE-FATIGUE-REDESIGN.md): the harness
-        // registered a tool_call handler too, and this extension only
-        // short-circuits on BLOCK — so an ALLOW here lets the same call reach
-        // the harness, whose authorize() may independently return
-        // needs-approval and ask the identical question again. That double
-        // dialog was two of the five prompts in the observed trace.
-        //
-        // Stamp the human's answer onto the event, keyed to THIS tool call. The
-        // harness consumes it in place of prompting. Both layers still evaluate
-        // and still enforce; only the second QUESTION disappears. Single-use and
-        // per-callId, so it can never be replayed onto a later call, and it is
-        // never persisted. A denial is never stamped: a decline blocks here, so
-        // the harness never sees the call.
-        markConfirmedForHarness(event);
-        // A confirmed read (e.g. an outside-root read approved in Attended)
-        // also earns read-before-edit credit for that file.
-        recordReadCredit(event, ctx);
-        // Backup-before-edit: same hard precondition as the allow path — a
-        // user-approved mutation of an existing file still needs its pre-image
-        // snapshotted first. Fails closed on backup failure.
-        const backupResult = takeBackup(event, ctx);
-        if (backupResult !== undefined) return backupResult;
-        const sandboxResult = applySandboxIfEnabled(event, ctx);
-        if (!sandboxResult.ok) return { block: true, reason: sandboxResult.reason };
-        return;
-      }
-      // Decision B: record a declined out-of-scope READ so a refused read is a
-      // first-class event, not just an inline block reason. Emitted only on the
-      // decline of a read-risk confirm (attended:read-outside-root) — an
-      // approved read takes the branch above and records nothing here, so there
-      // is no double-count. This lands in the control-plane diagnostic log (the
-      // retrospective reviewer reads the session transcript); it does NOT reach
-      // the harness tamper-evident chain — AU1 makes the harness audit() the
-      // sole writer of that chain and control-plane's block short-circuits the
-      // harness, so a control-plane-refused read cannot appear there. Closing
-      // that fully is a harness-side change tracked separately.
-      if (decision.riskCategory === "read") {
-        pi.appendEntry(DIAGNOSTIC_ENTRY_TYPE, {
-          kind: "read-out-of-scope-denied",
-          toolName: event.toolName,
-          ...(target !== null ? { target } : {}),
-          rule: decision.rule,
-          at: new Date().toISOString(),
-        });
-      }
-      return {
-        block: true,
-        reason: `[control plane] Denied by user confirmation (${decision.rule}). The operation did not run.`,
-      };
-    }
-
-    // Blocked.
-    return { block: true, reason: formatDenial(decision, event.toolName) };
-  };
-
-  // tool_result fires only for calls that actually executed (blocked calls
-  // never reach it), so this restamps read credit exactly once per completed
-  // edit/write — keeping follow-up edits of the same file free of a pointless
-  // "changed on disk" re-read demand.
-  pi.on("tool_result", (event: ToolResultEvent, ctx) => {
-    refreshReadCredit(event, ctx);
-  });
-
-  pi.on("tool_call", async (event: ToolCallEvent, ctx) => {
-    const decision = evaluateToolCall({
-      toolName: event.toolName,
-      toolInput: event.input as Record<string, unknown>,
-      phase: state.phase,
-      autonomy: state.autonomy,
-      projectRoot: rootOf(ctx),
-      cwd: ctx.cwd,
-      policy,
-      ops: pathOps,
-      agentDir: agentDir(),
-    });
-
-    // Reads free by default: a read outside the project root would otherwise
-    // confirm (attended:read-outside-root), which turns a normal read workload
-    // into a yes/no every few seconds. Downgrade it to a silent (still scope-
-    // checked, still read-before-edit-crediting) allow UNLESS the target is on
-    // the sensitive-path denylist — those keep the exfil confirm. In-scope reads
-    // were already allowed, so this only touches the out-of-root read prompt.
-    if (decision.action === "confirm" && decision.rule === "attended:read-outside-root") {
-      const rawPath = typeof (event.input as Record<string, unknown>).path === "string"
-        ? ((event.input as Record<string, unknown>).path as string)
-        : null;
-      const canonical = rawPath !== null ? canonicalizePath(rawPath, ctx.cwd, pathOps) : null;
-      if (canonical !== null && !isSensitiveReadTarget(canonical, agentDir(), sensitiveReadExtra())) {
-        recordReadCredit(event, ctx);
-        return; // allow silently
-      }
-      // Sensitive (or unresolvable): fall through to the confirm below.
-    }
-
-    // P1 (GATE-FATIGUE-REDESIGN.md): a harness tool whose effect is read-only
-    // flows free. These answer a question and change nothing — the harness
-    // itself already classifies them as reads at its own seam, so the attended
-    // confirm here was the only prompt standing in front of a lookup, and it
-    // was one of the five in the observed trace. Same shape as the reads-free
-    // downgrade above. Write-effect (harness_note, harness_set_posture) and
-    // escalating (harness_delegate) harness tools are deliberately excluded and
-    // keep their gate; a hard block is never downgraded, only a confirm.
-    if (decision.action === "confirm" && READ_EFFECT_HARNESS_TOOLS.has(event.toolName)) {
-      return; // read-effect harness tool: silent allow
-    }
-
-    // Advisor-consult budget (soft policy): a read-only advisor consult
-    // (harness_delegate kind:"advisor") is a cloud model - each call costs quota
-    // and latency. The first ADVISOR_CONSULTS_PER_TASK consults per session
-    // are silent; further consults hit the attended Yes/No/Always gate, where
-    // "Always" lifts the cap for the session.
-    // This only downgrades/gates the ATTENDED path - a consult a hard rule
-    // already blocks (phase/restricted/unattended/read-only) has
-    // decision.action === "block" and is left untouched, so the budget never
-    // expands capability. A no-UI session fails closed over budget. Allowed
-    // consults are already recorded in the harness tamper-evident chain (AU1);
-    // the control plane cannot write that chain, so budget blocks and lifts are
-    // recorded here as control-plane diagnostics instead.
-    const advisorConsult =
-      event.toolName === "harness_delegate" &&
-      (event.input as Record<string, unknown>).kind === "advisor";
-    if (advisorConsult && decision.action !== "block") {
-      // One shared per-session budget.
-      const taskKey = "__session__";
-      if (taskKey !== advisorBudgetTaskKey) {
-        advisorBudgetTaskKey = taskKey;
-        advisorConsultsThisTask = 0;
-      }
-      const withinBudget =
-        advisorBudgetLifted || advisorConsultsThisTask < ADVISOR_CONSULTS_PER_TASK;
-      if (!withinBudget) {
-        if (!ctx.hasUI) {
-          pi.appendEntry(DIAGNOSTIC_ENTRY_TYPE, {
-            kind: "advisor-budget-blocked",
-            reason: "no-ui",
-            count: advisorConsultsThisTask,
-            limit: ADVISOR_CONSULTS_PER_TASK,
-            taskKey,
-            at: new Date().toISOString(),
-          });
-          return {
-            block: true,
-            reason:
-              `[control plane] Advisor consult budget reached (${ADVISOR_CONSULTS_PER_TASK} per task) ` +
-              "and no confirmation UI is available; failing closed. Raise the budget or re-run in an " +
-              "attended session to approve further consults.",
-          };
-        }
-        const detail = [
-          `Advisor consult budget reached: ${advisorConsultsThisTask} of ${ADVISOR_CONSULTS_PER_TASK} used for this task.`,
-          "An advisor is a cloud model; each consult costs quota and latency.",
-          "",
-          "Approve this extra consult, skip it, or stop asking for the rest of the session.",
-        ].join("\n");
-        const choice = await promptAdvisorBudget(ctx, detail);
-        if (choice === "no") {
-          pi.appendEntry(DIAGNOSTIC_ENTRY_TYPE, {
-            kind: "advisor-budget-blocked",
-            count: advisorConsultsThisTask,
-            limit: ADVISOR_CONSULTS_PER_TASK,
-            taskKey,
-            at: new Date().toISOString(),
-          });
-          return {
-            block: true,
-            reason: `[control plane] Advisor consult declined (over the per-task budget of ${ADVISOR_CONSULTS_PER_TASK}).`,
-          };
-        }
-        if (choice === "always") {
-          advisorBudgetLifted = true;
-          pi.appendEntry(DIAGNOSTIC_ENTRY_TYPE, {
-            kind: "advisor-budget-lifted",
-            actor: "user",
-            provenance: "attended-dialog",
-            taskKey,
-            at: new Date().toISOString(),
-          });
-        }
-        advisorConsultsThisTask += 1;
-        pi.appendEntry(DIAGNOSTIC_ENTRY_TYPE, {
-          kind: "advisor-consult",
-          count: advisorConsultsThisTask,
-          overBudgetApproved: true,
-          taskKey,
-          at: new Date().toISOString(),
-        });
-        return; // approved over-budget consult: allow (downgrade any confirm)
-      }
-      advisorConsultsThisTask += 1;
-      pi.appendEntry(DIAGNOSTIC_ENTRY_TYPE, {
-        kind: "advisor-consult",
-        count: advisorConsultsThisTask,
-        overBudgetApproved: false,
-        taskKey,
-        at: new Date().toISOString(),
-      });
-      return; // within budget: silent allow (downgrade the attended confirm)
-    }
-
-    // Read-only harness shell flows freely: pi_harness_bash is bwrap-sandboxed
-    // by the harness with the scope root mounted READ-ONLY unless the call
-    // passes mode:"write" (see PHASE4-RO-SHELL-DESIGN.md). A read-mode call
-    // cannot mutate, cannot reach out-of-scope/credential paths (the mount table
-    // is the classifier), and has no network - so in Execute+attended it is
-    // auto-allowed silently instead of prompting for every wc/grep/git-status.
-    // The harness still writes the shell_exec audit (runId + exit code), so the
-    // run is recorded. Gated on bwrap being available: without it the harness
-    // would refuse and there is no read-only guarantee to lean on, so it falls
-    // through to the confirm (never a silent allow). A write-mode call also falls
-    // through to the gate (the Part-2 three-option dialog, scope root shown).
-    if (
-      event.toolName === "pi_harness_bash" &&
-      decision.action === "confirm" &&
-      (event.input as Record<string, unknown>).mode !== "write" &&
-      isBwrapAvailable()
-    ) {
-      return; // read-only sandboxed shell: silent allow
-    }
-
-    // Read-before-edit (hard rule): an edit/write targeting an EXISTING file
-    // must have read that file this session (and it must not have changed on
-    // disk since). This is a strict precondition on mutation — it preempts both
-    // the attended per-call confirm and the phase-switch dialog, because the
-    // actionable fix for a blind edit is to read the file first, not to confirm
-    // it or switch phase. New files are exempt; shell and reads are out of
-    // scope. Each denial is audited so refused blind writes are visible to
-    // /harness-eval and the retrospective reviewer.
-    const rbe = readBeforeEditViolation(event, ctx);
-    if (rbe !== null) {
-      const rule = rbe.stale ? "read-before-edit:stale" : "read-before-edit";
-      const why = rbe.stale
-        ? `"${rbe.canonical}" changed on disk since this session last read it (external modification).`
-        : `"${rbe.canonical}" has not been read in this session.`;
-      pi.appendEntry(DIAGNOSTIC_ENTRY_TYPE, {
-        kind: "blocked-read-before-edit",
-        toolName: event.toolName,
-        target: rbe.canonical,
-        stale: rbe.stale,
-        at: new Date().toISOString(),
-      });
-      return {
-        block: true,
-        reason:
-          `[control plane] Blocked tool "${event.toolName}" (${riskCategoryFor(event.toolName)}). ` +
-          `Rule: ${rule}. ${why} Inspect before editing — do not infer source state. ` +
-          `Fix: read ${rbe.canonical} first, then retry.`,
-      };
-    }
-
-    // Remembered decisions: a soft-policy rule the user saved converts a
-    // matching attended confirm into an allow, so the same prompt never recurs.
-    // Placed AFTER read-before-edit (a rule cannot resurrect a blind edit) and
-    // it never matches a sensitive-read confirm (rememberTargetFor -> null), so
-    // it can only skip a prompt the user has already, explicitly, agreed to skip
-    // — never loosen a hard boundary. Keyed by the SAME rememberTargetFor as the
-    // dialog's "Always", so path-ful, shell (by command) and tool-level
-    // (harness/foreign) rules all match here.
-    //
-    // Gated on hasUI by DEFAULT, unchanged: a rule suppresses a PROMPT, and a
-    // no-UI session has none, so it fails closed. The opt-in
-    // (/harness-rules headless on, persisted as applyWithoutUi) is the one way
-    // that default moves, and only a human can set it. It widens WHEN the
-    // user's existing approvals apply, never WHAT they cover — the rule set,
-    // its scope binding, and the hard boundaries above are untouched.
-    if (decision.action === "confirm" && (ctx.hasUI || rememberedRules.applyWithoutUi === true)) {
-      const remember = rememberTargetFor(event, decision, ctx);
-      if (
-        remember !== null &&
-        matchRule(rememberedRules, event.toolName, remember.target, rootOf(ctx)) !== null
-      ) {
-        pi.appendEntry(DIAGNOSTIC_ENTRY_TYPE, {
-          kind: "remembered-rule-allow",
-          toolName: event.toolName,
-          target: remember.target,
-          at: new Date().toISOString(),
-        });
-        recordReadCredit(event, ctx);
-        // P2: a remembered rule IS a human approval - the "Always" answer the
-        // user gave, replayed. Stamp it like the live dialog answer it stands
-        // in for, or the harness asks its own section-21 question about a call
-        // the user already approved (observed live: rule allowed
-        // harness_delegate, harness dialog still popped).
-        markConfirmedForHarness(event);
-        const backupResult = takeBackup(event, ctx);
-        if (backupResult !== undefined) return backupResult;
-        const sandboxResult = applySandboxIfEnabled(event, ctx);
-        if (!sandboxResult.ok) return { block: true, reason: sandboxResult.reason };
-        return; // allowed by a remembered rule, no prompt
-      }
-    }
-
-    // Attended phase-switch dialog: when a call is blocked SOLELY by the phase
-    // rule (a non-Execute phase prohibiting a mutating tool) and a UI is
-    // available, offer the human the same transition they could type as
-    // /mode manual — a prose dead end ("type /mode manual") becomes a Yes/No
-    // at the moment of the block. This is user-actor authority (the human
-    // answers), identical to the attended confirm and read-out-of-scope gates;
-    // it grants no model actor any new capability. Autonomy still gates
-    // independently: we recompute the decision AS IF already in Execute and,
-    // if that would still block, fall back to the plain block (never stack two
-    // escalations into one Yes); if it would only confirm, the retry hits the
-    // attended per-call dialog separately below.
-    if (decision.action === "block" && decision.rule.startsWith("phase:") && ctx.hasUI) {
-      const exec = stateForMode("manual");
-      const postSwitch = evaluateToolCall({
-        toolName: event.toolName,
-        toolInput: event.input as Record<string, unknown>,
-        phase: exec.phase,
-        autonomy: exec.autonomy,
-        projectRoot: rootOf(ctx),
-        cwd: ctx.cwd,
-        policy,
-        ops: pathOps,
-        agentDir: agentDir(),
-      });
-      if (postSwitch.action !== "block") {
-        const input = event.input as Record<string, unknown>;
-        const command = typeof input.command === "string" ? input.command : null;
-        const target = typeof input.path === "string" ? input.path : null;
-        // Clamped line-by-line: an over-wide line here crashes the renderer
-        // (see clampBodyLines).
-        const body = clampBodyLines(
-          [
-            `The current phase (${state.phase}) blocks mutating tool calls.`,
-            `Blocked tool: ${event.toolName}`,
-            target !== null ? `Target: ${target}` : null,
-            command !== null ? `Command: ${command}` : null,
-            "",
-            "Switching to Execute permits mutating tools until you change the phase back.",
-            postSwitch.action === "confirm"
-              ? "After switching, this call still requires a separate per-action confirmation (autonomy is unchanged)."
-              : null,
-          ]
-            .filter((line): line is string => line !== null)
-            .join("\n"),
-          safeDialogWidth(),
-        );
-        const approved = await ctx.ui.confirm("Switch to Execute phase?", body);
-        if (approved) {
-          const fromMode = modeOf(state.phase, state.autonomy) ?? state.phase;
-          setMode(ctx, "manual", false);
-          // Audit the phase change with the dialog as provenance so a
-          // dialog-driven switch is visible to review, and is
-          // attributable to the human who answered (user actor).
-          pi.appendEntry(DIAGNOSTIC_ENTRY_TYPE, {
-            kind: "phase-switch-via-dialog",
-            from: fromMode,
-            to: "manual",
-            actor: "user",
-            provenance: "attended-phase-dialog",
-            blockedTool: event.toolName,
-            blockedRule: decision.rule,
-            at: new Date().toISOString(),
-          });
-          // Re-dispatch the SAME call under the new phase so the user does not
-          // retype anything; autonomy gates it independently (attended → the
-          // per-call confirm dialog runs here).
-          return handleDecision(event, ctx, postSwitch);
-        }
-        // Declined: block exactly as today.
-        return handleDecision(event, ctx, decision);
-      }
-    }
-
-    return handleDecision(event, ctx, decision);
-  });
-
-  // ---- keybind consent (nothing about the user's keymap changes silently) ----
-  //
-  // The control-plane claims shift+tab for mode cycling (Claude Code-style),
-  // but pi reserves that key for app.thinking.cycle: extension shortcuts on
-  // reserved keys are skipped unless the user unbinds the action in
-  // keybindings.json. History: the README claimed that unbind was
-  // pre-configured; it never was, so the claim silently failed with a startup
-  // warning. The fix is consent-based: on first interactive use pi asks —
-  // Claude-style keybinds / record your own key / keep pi defaults — and only
-  // a recorded decision ever writes keybindings.json or claims a reserved
-  // key. alt+p is this extension's own shortcut and always cycles modes.
-  // Pure logic: ../src/control-plane/keybind-consent.ts.
-
-  const consentDir = agentConfigDir();
-  const storedKeybindConsent = readConsent(consentDir);
-  // A malformed consent file is reported + re-offered by offerKeybindSetup on
-  // session_start; here it only means "no usable decision yet".
-
-  // Cheat-sheet label matches what is actually claimed, never the intent.
-  let modeCycleLabel = "alt+p";
-  {
-    const stored = storedKeybindConsent.consent;
-    if (stored?.decision === "claude") modeCycleLabel = "alt+p / shift+tab";
-    else if (stored?.decision === "custom" && stored.customKey && validateRecordedKey(stored.customKey).ok) {
-      modeCycleLabel = `alt+p / ${stored.customKey}`;
-    }
-  }
-
-  // pi-tui's parseKey turns raw terminal bytes into a canonical key id
-  // ("\x13" -> "ctrl+s"); unavailable outside a real TUI, where the recorder
-  // is never shown anyway. Same fallback posture as the imports above.
-  let parseKeyFn: ((data: string) => string) | null = null;
-  try {
-    const tui = (await import("@earendil-works/pi-tui")) as unknown as {
-      parseKey?: (data: string) => string;
-    };
-    parseKeyFn = tui.parseKey ?? null;
-  } catch {
-    parseKeyFn = null;
-  }
-
-  const cheatLine = (text: string, width: number): string =>
-    truncateToWidth !== null ? truncateToWidth(text, width) : text.slice(0, Math.max(0, width));
-
-  const consentNow = () => new Date().toISOString();
-
-  const keybindDialog = <T>(
-    _tui: { requestRender?(): void },
-    _theme: unknown,
-    _keybindings: unknown,
-    done: (value: T) => void,
-  ) => {
-    const lines = [
-      "Keybind setup — control-plane mode cycling",
-      "",
-      "shift+tab is reserved by pi for thinking-level cycling, so this",
-      "extension's claim on it is skipped unless you unbind it here.",
-      "Nothing below changes your keymap without your explicit choice:",
-      "",
-      "  c  Claude Code-style: shift+tab cycles modes (thinking: /effort)",
-      "  r  record my own key for mode cycling",
-      "  k  keep pi defaults (alt+p only; shift+tab keeps cycling thinking)",
-      "",
-      "press c / r / k · esc keeps pi defaults · re-run anytime: /control-keys",
-    ];
-    return {
-      render: (width: number): string[] => lines.map((line) => cheatLine(line, width)),
-      handleInput: (data: string): void => {
-        if (data === "c") done("claude" as T);
-        else if (data === "r") done("custom" as T);
-        else if (data === "k" || data === "\x1b") done("keep-pi-defaults" as T);
-      },
-    };
-  };
-
-  const keybindRecorder = <T>(
-    tui: { requestRender?(): void },
-    _theme: unknown,
-    _keybindings: unknown,
-    done: (value: T) => void,
-  ) => {
-    let captured: string | null = null;
-    const lines = (): string[] => [
-      "Mode-cycle key recording",
-      "",
-      "Press the key combination now (ctrl/alt/super + key, or f1-f12).",
-      `Recorded: ${captured ?? "(none yet)"}`,
-      "",
-      captured ? "enter confirm · esc cancel · another combo replaces" : "esc cancel",
-    ];
-    return {
-      render: (width: number): string[] => lines().map((line) => cheatLine(line, width)),
-      handleInput: (data: string): void => {
-        const parsed = parseKeyFn !== null ? parseKeyFn(data) : data;
-        if (parsed === "escape" || parsed === "esc") {
-          done(null as T);
-          return;
-        }
-        if (parsed === "enter" || parsed === "return") {
-          if (captured !== null) done(captured as T);
-          return;
-        }
-        const canonical = canonicalizeKeyId(parsed);
-        if (canonical !== null) captured = canonical;
-        tui.requestRender?.();
-      },
-    };
-  };
-
-  const recordKeybindConsent = (
-    ctx: ExtensionContext,
-    consent: KeybindConsent,
-  ): boolean => {
-    const error = writeConsent(consentDir, consent);
-    if (error !== null) {
-      ctx.ui.notify(`Control plane: could not save the keybind decision (${error}). keybindings.json was not changed.`, "warning");
-      return false;
-    }
-    return true;
-  };
-
-  const applyClaudeKeybind = (ctx: ExtensionContext): void => {
-    const { config, malformed } = readKeybindingsConfig(consentDir);
-    if (malformed) {
-      ctx.ui.notify(
-        "Control plane: keybindings.json is not valid JSON; fix or remove it, then run /control-keys again. Nothing was changed.",
-        "warning",
-      );
-      return;
-    }
-    const occupants = findOccupantActions("shift+tab", effectiveBindings(config as Record<string, string> | null));
-    const unbinds = planUnbinds(occupants);
-    const writeError = writeKeybindingsConfig(consentDir, applyUnbinds(config, unbinds));
-    if (writeError !== null) {
-      ctx.ui.notify(`Control plane: could not update keybindings.json (${writeError}). Nothing was changed.`, "warning");
-      return;
-    }
-    if (!recordKeybindConsent(ctx, { version: 1, decision: "claude", unboundActions: unbinds, decidedAt: consentNow() })) {
-      return;
-    }
-    modeCycleLabel = "alt+p / shift+tab";
-    ctx.ui.notify(
-      "Saved: shift+tab now cycles modes (Claude-style) once you run /reload or restart pi. Thinking level stays on /effort.",
-      "info",
-    );
-  };
-
-  const applyCustomKeybind = async (ctx: ExtensionContext): Promise<void> => {
-    const ui = ctx.ui as unknown as {
-      custom: <T>(
-        factory: (
-          tui: { requestRender?(): void },
-          theme: unknown,
-          keybindings: unknown,
-          done: (v: T) => void,
-        ) => { render(width: number): string[]; handleInput(data: string): void },
-      ) => Promise<T>;
-      confirm: (message: string) => Promise<boolean>;
-    };
-    for (;;) {
-      const recorded = await ui.custom<string | null>((tui, theme, keybindings, done) =>
-        keybindRecorder<string | null>(tui, theme, keybindings, done),
-      );
-      if (recorded === null || recorded === undefined) {
-        ctx.ui.notify("Keybind recording cancelled; nothing was changed.", "info");
-        return;
-      }
-      const check = validateRecordedKey(recorded);
-      if (!check.ok) {
-        ctx.ui.notify(`Control plane: ${check.reason}`, "warning");
-        continue;
-      }
-      const key = check.key;
-      if ((OWN_EXTENSION_SHORTCUTS as readonly string[]).includes(key)) {
-        ctx.ui.notify(`Control plane: ${key} is already used by this extension (alt+h lists all shortcuts). Pick another.`, "warning");
-        continue;
-      }
-      const { config, malformed } = readKeybindingsConfig(consentDir);
-      if (malformed) {
-        ctx.ui.notify(
-          "Control plane: keybindings.json is not valid JSON; fix or remove it, then run /control-keys again. Nothing was changed.",
-          "warning",
-        );
-        return;
-      }
-      const occupants = findOccupantActions(key, effectiveBindings(config as Record<string, string> | null));
-      const unbinds = planUnbinds(occupants);
-      const inherited = occupants.filter((action) => !unbinds.includes(action));
-      if (unbinds.length > 0 || inherited.length > 0) {
-        const plan: string[] = [];
-        if (unbinds.length > 0) plan.push(`unbind ${unbinds.join(", ")} in keybindings.json`);
-        if (inherited.length > 0) {
-          plan.push(`${inherited.join(", ")} keep their bindings but the control-plane shortcut takes priority`);
-        }
-        const confirmed = await ui.confirm(
-          `"${key}" is currently bound to: ${occupants.join(", ")}. Plan: ${plan.join("; ")}. Proceed?`,
-        );
-        if (!confirmed) {
-          ctx.ui.notify("Cancelled; nothing was changed.", "info");
-          return;
-        }
-      }
-      if (unbinds.length > 0 || config !== undefined) {
-        const writeError = writeKeybindingsConfig(consentDir, applyUnbinds(config, unbinds));
-        if (writeError !== null) {
-          ctx.ui.notify(`Control plane: could not update keybindings.json (${writeError}). Nothing was changed.`, "warning");
-          return;
-        }
-      }
-      if (!recordKeybindConsent(ctx, { version: 1, decision: "custom", customKey: key, unboundActions: unbinds, decidedAt: consentNow() })) {
-        return;
-      }
-      modeCycleLabel = `alt+p / ${key}`;
-      ctx.ui.notify(
-        `Saved: ${key} now cycles modes (alt+p unchanged) once you run /reload or restart pi.`,
-        "info",
-      );
-      return;
-    }
-  };
-
-  const applyKeepPiKeybind = (ctx: ExtensionContext): void => {
-    if (!recordKeybindConsent(ctx, { version: 1, decision: "keep-pi-defaults", decidedAt: consentNow() })) {
-      return;
-    }
-    modeCycleLabel = "alt+p";
-    ctx.ui.notify(
-      "Pi defaults kept: shift+tab cycles thinking level, alt+p cycles modes. Re-run /control-keys anytime.",
-      "info",
-    );
-  };
-
-  /**
-   * Offer the consent dialog once (no recorded decision yet), or verify the
-   * stored decision still matches keybindings.json (drift is reported, never
-   * auto-repaired — re-binding is the user's prerogative). Silent no-op
-   * without a modal host or when ui.custom is unavailable (headless, tests).
-   */
-  const offerKeybindSetup = async (ctx: ExtensionContext, options: { force?: boolean } = {}): Promise<void> => {
-    try {
-      if (ctx.mode !== "tui") return;
-      const { consent, malformed } = readConsent(consentDir);
-      if (malformed) {
-        ctx.ui.notify(
-          `Control plane: ${CONSENT_FILE} in the pi agent directory is invalid and was ignored; choose your keybind preference via /control-keys.`,
-          "warning",
-        );
-      }
-      if (!options.force && consent !== null) {
-        const { config, malformed: bindingsMalformed } = readKeybindingsConfig(consentDir);
-        if (!bindingsMalformed) {
-          const drifted = consentDrift(consent, config ?? {});
-          if (drifted.length > 0) {
-            ctx.ui.notify(
-              `Control plane: ${drifted.join(", ")} is bound again in keybindings.json, so the recorded mode-cycle claim is inactive. Review /control-keys or the file.`,
-              "warning",
-            );
-          }
-        }
-        return;
-      }
-      // The dialog below needs a modal host; without one (headless runs,
-      // test fakes) record nothing and stay silent.
-      if (typeof (ctx.ui as { custom?: unknown }).custom !== "function") return;
-      const ui = ctx.ui as unknown as {
-        custom: <T>(
-          factory: (
-            tui: { requestRender?(): void },
-            theme: unknown,
-            keybindings: unknown,
-            done: (v: T) => void,
-          ) => { render(width: number): string[]; handleInput(data: string): void },
-        ) => Promise<T>;
-      };
-      const choice = await ui.custom<"claude" | "custom" | "keep-pi-defaults">((tui, theme, keybindings, done) =>
-        keybindDialog<"claude" | "custom" | "keep-pi-defaults">(tui, theme, keybindings, done),
-      );
-      if (choice === "claude") applyClaudeKeybind(ctx);
-      else if (choice === "custom") await applyCustomKeybind(ctx);
-      else if (choice === "keep-pi-defaults") applyKeepPiKeybind(ctx);
-      // undefined/null host result: record nothing, prompt again next session.
-    } catch (error) {
-      ctx.ui.notify(
-        `Control plane: keybind setup failed (${error instanceof Error ? error.message : String(error)}). Nothing was changed.`,
-        "warning",
-      );
-    }
-  };
-
   // ---- commands ----
 
   /** Shared by /todo-clear and /task clear: remove every task (unfinished
@@ -3670,17 +2155,6 @@ export default async function controlPlaneExtension(pi: ExtensionAPI) {
       } catch {
         ctx.ui.notify(`${result.message}. Model notification failed; the task remains saved and will appear in the next task-context refresh.`, "warning");
       }
-    },
-  });
-
-  pi.registerCommand("control-keys", {
-    description: "Review or change the consent-based mode-cycle keybind (Claude-style / custom / pi defaults)",
-    handler: async (args, ctx) => {
-      if (args.trim()) {
-        ctx.ui.notify("Usage: /control-keys (opens the keybind consent dialog)", "warning");
-        return;
-      }
-      await offerKeybindSetup(ctx, { force: true });
     },
   });
 
@@ -3983,31 +2457,6 @@ export default async function controlPlaneExtension(pi: ExtensionAPI) {
     },
   });
 
-  pi.registerCommand("mode", {
-    description: "Show or set the mode (plan/manual/accept/auto)",
-    getArgumentCompletions: (prefix) => {
-      const subs = ["plan", "manual", "accept", "auto"];
-      const matches = subs.filter((s) => s.startsWith(prefix.toLowerCase()));
-      return matches.length > 0 ? matches.map((s) => ({ value: s, label: s })) : null;
-    },
-    handler: async (args, ctx) => {
-      const command = parseModeArgs(args);
-      if (command.kind === "usage") {
-        emit("usage", [`Unknown mode "${command.attempted ?? ""}".`, ...USAGE.mode]);
-        return;
-      }
-      if (command.kind === "show") {
-        emit("mode", [
-          `Current mode: ${displayMode(state.phase, state.autonomy, policy !== null)}`,
-          "",
-          ...USAGE.mode,
-        ]);
-        return;
-      }
-      setMode(ctx, command.mode, command.sandboxAlias);
-    },
-  });
-
   const EFFORT_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
   type EffortLevel = Parameters<typeof pi.setThinkingLevel>[0];
   pi.registerCommand("effort", {
@@ -4112,238 +2561,12 @@ export default async function controlPlaneExtension(pi: ExtensionAPI) {
     },
   });
 
-  pi.registerCommand("bwrap", {
-    description: "Real OS-level sandboxing for bash (bubblewrap)",
-    getArgumentCompletions: (prefix) => {
-      const subs = ["status", "on", "off", "network on", "network off"];
-      const matches = subs.filter((s) => s.startsWith(prefix.toLowerCase()));
-      return matches.length > 0 ? matches.map((s) => ({ value: s, label: s })) : null;
-    },
-    handler: async (args, ctx) => {
-      const command = parseBwrapArgs(args);
-      switch (command.kind) {
-        case "usage":
-          emit("usage", [
-            "Usage: /bwrap [status|on|off|network on|network off]",
-            "  /bwrap             — show current sandbox status",
-            "  /bwrap on          — wrap every allowed bash call in bubblewrap (unprivileged",
-            "                       Linux namespaces): project root read-write, system",
-            "                       toolchains + $HOME read-only, credential paths from",
-            "                       policy/default-policy.json blanked, network unshared",
-            "  /bwrap off         — stop wrapping bash calls (default)",
-            "  /bwrap network on  — allow sandboxed commands to reach the network",
-            "  /bwrap network off — unshare networking again (default when sandbox is on)",
-            "",
-            "This is real kernel-enforced isolation via bwrap, independent of the Pi-level",
-            "tool-policy checks. See docs/SECURITY.md for exactly what bwrap does and does",
-            "not guarantee.",
-          ]);
-          return;
-        case "status": {
-          const bwrapLine = isBwrapAvailable() ? "bwrap binary: found on PATH" : "bwrap binary: NOT found on PATH";
-          emit("bwrap", [
-            `Sandbox: ${sandbox.enabled ? "on" : "off"}`,
-            `Network: ${sandbox.network ? "on (shared)" : "off (unshared)"}`,
-            bwrapLine,
-          ]);
-          return;
-        }
-        case "on": {
-          if (!isBwrapAvailable()) {
-            ctx.ui.notify(
-              "The `bwrap` (bubblewrap) binary was not found on PATH. Install it first - sandboxing cannot be enabled without it.",
-              "error",
-            );
-            return;
-          }
-          sandbox = { ...sandbox, enabled: true };
-          persistSandbox();
-          updateStatus(ctx);
-          ctx.ui.notify(
-            `Bwrap sandbox enabled (network ${sandbox.network ? "on" : "off"}). Every allowed bash call now runs isolated.`,
-            "info",
-          );
-          return;
-        }
-        case "off": {
-          sandbox = { ...sandbox, enabled: false };
-          persistSandbox();
-          updateStatus(ctx);
-          ctx.ui.notify("Bwrap sandbox disabled. Bash calls run directly on the host again.", "info");
-          return;
-        }
-        case "network": {
-          sandbox = { ...sandbox, network: command.on };
-          persistSandbox();
-          updateStatus(ctx);
-          ctx.ui.notify(
-            `Sandbox networking ${command.on ? "enabled" : "disabled"}.` +
-              (sandbox.enabled ? "" : " (Sandbox is currently off; this takes effect once /bwrap on is run.)"),
-            "info",
-          );
-          return;
-        }
-      }
-    },
-  });
-
-  pi.registerCommand("harness-thinking-budget", {
-    description: "Show or toggle the per-message thinking budget (anti-overexpansion abort)",
-    getArgumentCompletions: (prefix) => {
-      const matches = ["on", "off", "status"].filter((s) => s.startsWith(prefix.toLowerCase()));
-      return matches.length > 0 ? matches.map((s) => ({ value: s, label: s })) : null;
-    },
-    handler: async (args, ctx) => {
-      const sub = (args.trim().split(/\s+/)[0] || "status").toLowerCase();
-      if (sub === "on" || sub === "off") {
-        thinkingBudgetEnabled = sub === "on";
-      } else if (sub !== "status") {
-        ctx.ui.notify("Usage: /harness-thinking-budget on|off|status", "warning");
-        return;
-      }
-      const level = ctx.thinkingLevel ?? "off";
-      const budget = thinkingBudgetFor(level);
-      emit("harness-thinking-budget", [
-        `Thinking budget: ${thinkingBudgetEnabled ? "on" : "off"} (session; restart re-enables)`,
-        `Current level ${level}: ${budget === null ? "unlimited" : `${budget} chars per assistant message`}`,
-      ]);
-    },
-  });
-
-  pi.registerCommand("harness-rules", {
-    description: "Save, list, or revoke remembered soft-policy rules (Always-allow decisions)",
-    getArgumentCompletions: (prefix) => {
-      const subs = ["list", "allow ", "revoke ", "clear", "headless "];
-      const matches = subs.filter((s) => s.startsWith(prefix.toLowerCase()));
-      return matches.length > 0 ? matches.map((s) => ({ value: s, label: s.trim() })) : null;
-    },
-    handler: async (args, ctx) => {
-      const parts = args.trim().split(/\s+/).filter(Boolean);
-      const sub = (parts[0] ?? "list").toLowerCase();
-      if (sub === "list" || parts.length === 0) {
-        emit("harness-rules", [
-          ...renderRulesList(rememberedRules),
-          "",
-          "Save: /harness-rules allow <tool> <path>   Revoke: /harness-rules revoke <id>   Clear: /harness-rules clear",
-          `Apply without a confirmation UI: ${rememberedRules.applyWithoutUi === true ? "on" : "off"} (/harness-rules headless on|off)`,
-        ]);
-        return;
-      }
-      // The only switch that lets a confirm gate be satisfied with no UI. It
-      // does not create approvals - it decides whether the ones the user
-      // already saved apply when nobody can answer a dialog, which is what a
-      // non-interactive or piped session needs.
-      if (sub === "headless") {
-        const target = (parts[1] ?? "").toLowerCase();
-        if (target !== "on" && target !== "off") {
-          ctx.ui.notify("Usage: /harness-rules headless on|off", "warning");
-          return;
-        }
-        rememberedRules = { ...rememberedRules, applyWithoutUi: target === "on" };
-        persistRules();
-        emit("harness-rules", [
-          target === "on"
-            ? "Remembered rules now apply in sessions with no confirmation UI. Only calls matching a rule you already saved are allowed; everything else still fails closed."
-            : "Remembered rules no longer apply without a confirmation UI (default). A no-UI session fails closed on every confirm.",
-        ]);
-        return;
-      }
-      if (sub === "allow") {
-        const tool = parts[1];
-        const rawTarget = parts.slice(2).join(" ");
-        if (tool === undefined || rawTarget.length === 0) {
-          ctx.ui.notify("Usage: /harness-rules allow <tool> <path>", "warning");
-          return;
-        }
-        const canonical = canonicalizePath(rawTarget, ctx.cwd, pathOps);
-        if (canonical === null) {
-          ctx.ui.notify(`Could not resolve path "${rawTarget}".`, "warning");
-          return;
-        }
-        // Sensitive reads stay unrememberable-as-allow (hard boundary).
-        if (tool === "read" && isSensitiveReadTarget(canonical, agentDir(), sensitiveReadExtra())) {
-          ctx.ui.notify(
-            `Refused: "${canonical}" is a sensitive path; a sensitive read cannot be remembered as allow.`,
-            "warning",
-          );
-          return;
-        }
-        const scopeRoot = rootOf(ctx as ExtensionContext);
-        const result = addRule(rememberedRules, { tool, target: canonical, scopeRoot }, new Date().toISOString());
-        if (result.rule === null) {
-          ctx.ui.notify("Remembered-rule limit reached; not saved.", "warning");
-          return;
-        }
-        if (result.duplicate) {
-          ctx.ui.notify(`Already remembered: allow ${tool} on ${canonical} (rule ${result.rule.id}).`, "info");
-          return;
-        }
-        rememberedRules = result.state;
-        persistRules();
-        pi.appendEntry(DIAGNOSTIC_ENTRY_TYPE, {
-          kind: "remembered-rule-added",
-          actor: "user",
-          provenance: "harness-rules-command",
-          ruleId: result.rule.id,
-          toolName: tool,
-          target: canonical,
-          scopeRoot,
-          at: new Date().toISOString(),
-        });
-        ctx.ui.notify(
-          `Remembered: allow ${tool} on ${canonical} (rule ${result.rule.id}). Revoke with /harness-rules revoke ${result.rule.id}.`,
-          "info",
-        );
-        return;
-      }
-      if (sub === "revoke" || sub === "remove") {
-        const id = parts[1];
-        if (id === undefined) {
-          ctx.ui.notify("Usage: /harness-rules revoke <id>  (see /harness-rules list for ids)", "warning");
-          return;
-        }
-        const result = removeRule(rememberedRules, id, new Date().toISOString());
-        if (result.removed === null) {
-          ctx.ui.notify(`No remembered rule with id "${id}".`, "warning");
-          return;
-        }
-        rememberedRules = result.state;
-        persistRules();
-        pi.appendEntry(DIAGNOSTIC_ENTRY_TYPE, {
-          kind: "remembered-rule-revoked",
-          actor: "user",
-          ruleId: id,
-          at: new Date().toISOString(),
-        });
-        ctx.ui.notify(
-          `Revoked rule ${id} (was: allow ${result.removed.tool} on ${result.removed.target}).`,
-          "info",
-        );
-        return;
-      }
-      if (sub === "clear") {
-        const count = rememberedRules.rules.length;
-        rememberedRules = emptyRules(new Date().toISOString());
-        persistRules();
-        pi.appendEntry(DIAGNOSTIC_ENTRY_TYPE, {
-          kind: "remembered-rules-cleared",
-          actor: "user",
-          count,
-          at: new Date().toISOString(),
-        });
-        ctx.ui.notify(`Cleared ${count} remembered rule(s).`, "info");
-        return;
-      }
-      ctx.ui.notify("Usage: /harness-rules [list|revoke <id>|clear]", "warning");
-    },
-  });
-
   // ---- web search tool (searxng-backed, see websearch.ts) ----
   // Named "local_web_search", not the more obvious "web_search": pi-web-access
   // (if installed) already registers a tool literally named "web_search", and
   // Pi's tool registry is last-registered-wins with no collision detection or
   // picker - reusing that name would silently shadow whichever one loads
-  // second, not error or merge. See the note on READ_TOOLS in tool-policy.ts.
+  // second, not error or merge.
 
   if (TypeBoxType !== null) {
     const T = TypeBoxType;
@@ -4351,7 +2574,7 @@ export default async function controlPlaneExtension(pi: ExtensionAPI) {
       name: "local_web_search",
       label: "Local Web Search",
       description:
-        "Search the web via the user's local searxng instance (free, no API key). Read-only: never mutates anything, available in every mode including read-only Plan.",
+        "Search the web via the user's local searxng instance (free, no API key). Read-only: never mutates anything.",
       promptSnippet: "local_web_search(query) — search the web via local searxng",
       parameters: T.Object({
         query: T.String({ description: "The search query." }),
@@ -4462,9 +2685,7 @@ export default async function controlPlaneExtension(pi: ExtensionAPI) {
     });
 
     // ---- image generation tool (qwen-image via sd-server, see imagegen.ts) ----
-    // Mutate-classified: it writes a PNG at `path`, so it goes through the same
-    // policy gate, read-before-edit and backup-before-edit hooks as `write`
-    // (blocked in read-only Plan, confirmed or allowed per the autonomy ladder).
+    // Writes a PNG at `path` (creates or overwrites it).
     pi.registerTool({
       name: "generate_image",
       label: "Generate Image",
@@ -4723,13 +2944,18 @@ export default async function controlPlaneExtension(pi: ExtensionAPI) {
         draft = "";
       }
     }
+    const appendedPreview: string[] = [];
+    const scratchPreview = renderScratchpadBlock(scratchpad, LIMITS.injectionTotal);
+    const todoPreview = renderTodoBlock(todo, LIMITS.injectionTotal);
+    if (scratchPreview !== null) appendedPreview.push(scratchPreview);
+    if (todoPreview !== null) appendedPreview.push(todoPreview);
     const serialized =
       serializeContext(systemPrompt, messages, {
         draft,
-        previewLines: opts.includeDraft
+        previewLines: opts.includeDraft && appendedPreview.length > 0
           ? [
               "──── appended automatically to the system prompt each turn (read-only preview): ────",
-              ...buildInjectionBlock(state, policy !== null).split("\n"),
+              ...appendedPreview.join("\n\n").split("\n"),
             ]
           : undefined,
       }) +
@@ -4895,7 +3121,7 @@ export default async function controlPlaneExtension(pi: ExtensionAPI) {
         custom?: <T>(factory: unknown, options?: unknown) => Promise<T>;
       };
       if (ctx.mode !== "tui" || typeof uiAny.custom !== "function") {
-        emit("hotkeys", renderHotkeyCheatsheet(modeCycleLabel));
+        emit("hotkeys", renderHotkeyCheatsheet());
         return;
       }
       if (hotkeysModalOpen) return;
@@ -4904,7 +3130,7 @@ export default async function controlPlaneExtension(pi: ExtensionAPI) {
         await uiAny.custom<void>(
           (_tui: unknown, theme: { fg(color: string, text: string): string }, _kb: unknown, done: (r: void) => void) => ({
             render: (width: number) => {
-              const lines = renderHotkeyCheatsheet(modeCycleLabel);
+              const lines = renderHotkeyCheatsheet();
               const inner = Math.max(20, Math.min(width - 6, Math.max(...lines.map((l) => l.length)) + 2));
               const top = "╭" + "─".repeat(inner + 2) + "╮";
               const bottom = "╰" + "─".repeat(inner + 2) + "╯";
@@ -5081,37 +3307,4 @@ export default async function controlPlaneExtension(pi: ExtensionAPI) {
     },
   });
 
-  const cycleModeHandler = (ctx: ExtensionContext) => {
-    // Combos with no mode (restored old sessions) enter the cycle at plan.
-    const current = modeOf(state.phase, state.autonomy) ?? "plan";
-    setMode(ctx, cycleMode(current), false);
-  };
-
-  pi.registerShortcut("alt+p", {
-    description: "Control plane: cycle mode",
-    handler: cycleModeHandler,
-  });
-
-  // Consent-gated extra mode-cycle key. shift+tab is pi's reserved
-  // "cycle thinking level" action: extension claims on reserved keys are
-  // skipped with a startup warning unless the user unbinds the action in
-  // keybindings.json. This extension therefore registers the extra binding
-  // ONLY after a recorded consent (see offerKeybindSetup + /control-keys);
-  // without consent nothing is overridden and alt+p keeps working.
-  if (storedKeybindConsent.consent?.decision === "claude") {
-    pi.registerShortcut("shift+tab", {
-      description: "Control plane: cycle mode",
-      handler: cycleModeHandler,
-    });
-  } else if (
-    storedKeybindConsent.consent?.decision === "custom" &&
-    storedKeybindConsent.consent.customKey !== undefined &&
-    validateRecordedKey(storedKeybindConsent.consent.customKey).ok
-  ) {
-    const customModeCycleKey = storedKeybindConsent.consent.customKey;
-    pi.registerShortcut(customModeCycleKey, {
-      description: "Control plane: cycle mode",
-      handler: cycleModeHandler,
-    });
-  }
 }

@@ -70,12 +70,12 @@
     "syntaxOperator": "#F48CFF",
     "syntaxPunctuation": "gray",
     "thinkingOff": "#697792",
-    "thinkingMinimal": "#706E9C",
-    "thinkingLow": "#7A75B8",
-    "thinkingMedium": "#897DD2",
-    "thinkingHigh": "#A080ED",
-    "thinkingXhigh": "#B88CFF",
-    "thinkingMax": "#D1A3FF",
+    "thinkingMinimal": "#8A3A2E",
+    "thinkingLow": "#B8421C",
+    "thinkingMedium": "#E05C16",
+    "thinkingHigh": "#FF8A1F",
+    "thinkingXhigh": "#FFC233",
+    "thinkingMax": "#FFF3B0",
     "bashMode": "green"
   },
   "export": {
